@@ -142,6 +142,7 @@ def build_stamp_llm_predictor(args) -> STAMPTimeLLMPredictor:
         enc_in=int(args.nnodes * args.out_channels),
         patch_len=int(getattr(args, "llm_patch_len", 4)),
         stride=int(getattr(args, "llm_stride", 2)),
+        patch_mode=str(getattr(args, "llm_patch_mode", "channel")),
         d_model=int(getattr(args, "llm_d_model", 32)),
         d_ff=int(getattr(args, "llm_d_ff", 32)),
         n_heads=int(getattr(args, "llm_n_heads", 4)),
@@ -158,13 +159,26 @@ def build_stamp_llm_predictor(args) -> STAMPTimeLLMPredictor:
         hf_cache_dir=getattr(args, 'hf_cache_dir', None),
         hf_local_files_only=bool(getattr(args, 'hf_local_files_only', False)),
         llm_use_cache=bool(getattr(args, 'llm_use_cache', False)),
+        # prompt
         prompt_mode=str(getattr(args, "llm_prompt_mode", "stats_short")),
         prompt_root=str(getattr(args, "llm_prompt_root", "expe/prompt_bank")),
         dataset_name=str(getattr(args, "data", "SWaT")),
         prompt_domain=str(getattr(args, "llm_prompt_domain", "anomaly_detection")),
         top_k_lags=int(getattr(args, "llm_top_k_lags", 5)),
+        prompt_max_length=int(getattr(args, "llm_prompt_max_length", 512)),
+        # RAG
+        rag_mode=str(getattr(args, "llm_rag_mode", "none")),
+        rag_memory_path=str(getattr(args, "llm_rag_memory", "")),
+        rag_topk=int(getattr(args, "llm_rag_topk", 3)),
+        rag_max_items=int(getattr(args, "llm_rag_max_items", 10000)),
+        rag_seed=int(getattr(args, "llm_rag_seed", 42)),
+        rag_prefix_len=int(getattr(args, "llm_rag_prefix_len", 4)),
+        rag_prefix_dropout=float(getattr(args, "llm_rag_prefix_dropout", 0.0)),
+        # output
         head_dropout=float(getattr(args, "llm_head_dropout", 0.0)),
         pred_activation=str(getattr(args, "llm_pred_activation", "none")),
+        use_llm_output_proj=bool(getattr(args, "llm_use_output_proj", True)),
+        llm_out_proj_dropout=float(getattr(args, "llm_out_proj_dropout", 0.0)),
     )
 
     return STAMPTimeLLMPredictor(

@@ -64,6 +64,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument('--recon_model', default="mamba", type=str,
                         help="reconstruction branch type: ae | mamba")
 
+    # -------------------------- temporal/spatial attention method (STAMP-GAT) --------------------------
+    # Required by model.net.STATModel. Kept in test.py already; add here for symmetry.
+    parser.add_argument(
+        '--temp_method',
+        default='SAttn',
+        type=str,
+        choices=['Conv', 'Attn', 'SAttn'],
+        help='(pred_model=gat) temporal method: Conv | Attn | SAttn (default: SAttn)'
+    )
+
     # -------------------------- graph / STAMP-GAT params --------------------------
     parser.add_argument('--nnodes', type=int, default=45, help='number of nodes/features')
     parser.add_argument('--top_k', type=int, default=10, help='top-k neighbors for graph')

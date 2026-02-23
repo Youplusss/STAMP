@@ -14,6 +14,7 @@
             <excludedPath path="/expe/pth" />
             <excludedPath path="/expe_branch" />
             <excludedPath path="/log" />
+            <excludedPath local="true" path="$PROJECT_DIR$/../STAMP/tmp" />
           </excludedPaths>
         </serverdata>
       </paths>

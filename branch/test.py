@@ -44,6 +44,12 @@ _FIXED_DEFAULTS = {
     "down_len": 100,
     "is_mas": True,
     "real_value": False,
+
+    # evaluation
+    "search_steps": 50,
+    "test_topk": 1,
+    "test_topk_agg": "sum",
+
     # mamba
     "mamba_use_mas": True,
     "mamba_d_model": 256,
@@ -74,22 +80,19 @@ _FIXED_DEFAULTS = {
     "llm_use_mas": False,
     "llm_patch_len": 4,
     "llm_stride": 2,
-    "llm_d_model": 32,
-    "llm_d_ff": 32,
-    "llm_n_heads": 4,
-    "llm_dropout": 0.1,
-    "llm_head_dropout": 0.0,
-    "llm_pred_activation": "none",
-    "llm_prompt_mode": "stats_short",
-    "llm_prompt_root": "expe/prompt_bank",
-    "llm_prompt_domain": "anomaly_detection",
-    "llm_top_k_lags": 5,
-    "llm_feature_mixer": "none",
-    "llm_mixer_rank": 64,
-    # evaluation
-    "search_steps": 50,
-    "test_topk": 1,
-    "test_topk_agg": "sum",
+    "llm_patch_mode": "channel",
+    "llm_prompt_max_length": 512,
+    "llm_rag_mode": "none",
+    "llm_rag_memory": "",
+    "llm_rag_topk": 3,
+    "llm_rag_max_items": 10000,
+    "llm_rag_seed": 42,
+    # new (patched llm_time_llm)
+    "llm_use_output_proj": True,
+    "llm_out_proj_dropout": 0.0,
+    "llm_rag_prefix_len": 4,
+    "llm_rag_prefix_dropout": 0.0,
+    # ...existing code...
 }
 
 
@@ -172,6 +175,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--llm_dtype", type=str, default=_FIXED_DEFAULTS["llm_dtype"], choices=["auto", "float16", "bfloat16", "float32"])
     p.add_argument("--llm_grad_ckpt", default=_FIXED_DEFAULTS["llm_grad_ckpt"], type=eval)
     p.add_argument("--llm_use_cache", default=_FIXED_DEFAULTS["llm_use_cache"], type=eval)
+
+    # new: patch/prompt/RAG knobs (for llm_pred)
+    p.add_argument("--llm_patch_len", type=int, default=_FIXED_DEFAULTS["llm_patch_len"], help="time patch length")
+    p.add_argument("--llm_stride", type=int, default=_FIXED_DEFAULTS["llm_stride"], help="patch stride")
+    p.add_argument("--llm_patch_mode", type=str, default=_FIXED_DEFAULTS["llm_patch_mode"], choices=["channel", "multivar", "multivar_v2"])
+
+    # new: model capacity / regularization knobs (keep in sync with branch/run.py)
+    p.add_argument("--llm_d_model", type=int, default=_FIXED_DEFAULTS.get("llm_d_model", 32))
+    p.add_argument("--llm_d_ff", type=int, default=_FIXED_DEFAULTS.get("llm_d_ff", 32))
+    p.add_argument("--llm_n_heads", type=int, default=_FIXED_DEFAULTS.get("llm_n_heads", 4))
+    p.add_argument("--llm_dropout", type=float, default=_FIXED_DEFAULTS.get("llm_dropout", 0.1))
+    p.add_argument("--llm_head_dropout", type=float, default=_FIXED_DEFAULTS.get("llm_head_dropout", 0.0))
+    p.add_argument("--llm_pred_activation", type=str, default=_FIXED_DEFAULTS.get("llm_pred_activation", "none"), choices=["none", "sigmoid", "tanh"])
+
+    # new: prompt knobs
+    p.add_argument("--llm_prompt_mode", type=str, default=_FIXED_DEFAULTS.get("llm_prompt_mode", "stats_short"), choices=["none", "dataset", "stats", "stats_short"])
+    p.add_argument("--llm_prompt_root", type=str, default=_FIXED_DEFAULTS.get("llm_prompt_root", "expe/prompt_bank"))
+    p.add_argument("--llm_prompt_domain", type=str, default=_FIXED_DEFAULTS.get("llm_prompt_domain", "anomaly_detection"))
+    p.add_argument("--llm_top_k_lags", type=int, default=_FIXED_DEFAULTS.get("llm_top_k_lags", 5))
+
+    # new: feature mixer (optional)
+    p.add_argument("--llm_feature_mixer", type=str, default=_FIXED_DEFAULTS.get("llm_feature_mixer", "none"), choices=["none", "identity", "mlp", "lowrank", "mix"])
+    p.add_argument("--llm_mixer_rank", type=int, default=_FIXED_DEFAULTS.get("llm_mixer_rank", 64))
 
     # evaluation params (keep but optional)
     p.add_argument("--search_steps", type=int, default=_FIXED_DEFAULTS["search_steps"])

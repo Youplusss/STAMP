@@ -90,6 +90,18 @@ _FIXED_DEFAULTS = {
     "llm_use_mas": False,
     "llm_patch_len": 4,
     "llm_stride": 2,
+    "llm_patch_mode": "channel",
+    "llm_prompt_max_length": 512,
+    "llm_rag_mode": "none",
+    "llm_rag_memory": "",
+    "llm_rag_topk": 3,
+    "llm_rag_max_items": 10000,
+    "llm_rag_seed": 42,
+    # new (patched llm_time_llm)
+    "llm_use_output_proj": True,
+    "llm_out_proj_dropout": 0.0,
+    "llm_rag_prefix_len": 4,
+    "llm_rag_prefix_dropout": 0.0,
     "llm_d_model": 32,
     "llm_d_ff": 32,
     "llm_n_heads": 4,
@@ -170,9 +182,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--llm_model", type=str, default="gpt2", help="HF repo id or local snapshot path")
     p.add_argument("--llm_backend", type=str, default=_FIXED_DEFAULTS["llm_backend"], help="gpt2 | bert | llama (AutoModel)")
     p.add_argument("--hf_cache_dir", type=str, default=None)
-    # IMPORTANT:
-    # - False (default): if not found in local cache, allow downloading from Hub (will respect HF_ENDPOINT/HF_TOKEN env).
-    # - True: offline-only, never download.
     p.add_argument("--hf_local_files_only", default=False, type=eval)
     p.add_argument("--llm_layers", type=int, default=_FIXED_DEFAULTS["llm_layers"])
     p.add_argument(
@@ -183,6 +192,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--llm_grad_ckpt", default=_FIXED_DEFAULTS["llm_grad_ckpt"], type=eval)
     p.add_argument("--llm_use_cache", default=_FIXED_DEFAULTS["llm_use_cache"], type=eval)
+
+    # new: patch/prompt/RAG knobs
+    p.add_argument("--llm_patch_len", type=int, default=_FIXED_DEFAULTS["llm_patch_len"], help="time patch length")
+    p.add_argument("--llm_stride", type=int, default=_FIXED_DEFAULTS["llm_stride"], help="patch stride")
+    p.add_argument("--llm_patch_mode", type=str, default=_FIXED_DEFAULTS["llm_patch_mode"], choices=["channel", "multivar", "multivar_v2"])
+
+    # new: model capacity / regularization knobs
+    p.add_argument("--llm_d_model", type=int, default=_FIXED_DEFAULTS["llm_d_model"], help="patch token embedding dim")
+    p.add_argument("--llm_d_ff", type=int, default=_FIXED_DEFAULTS["llm_d_ff"], help="LLM-side hidden used by TS head")
+    p.add_argument("--llm_n_heads", type=int, default=_FIXED_DEFAULTS["llm_n_heads"], help="reprogramming attention heads")
+    p.add_argument("--llm_dropout", type=float, default=_FIXED_DEFAULTS["llm_dropout"], help="dropout inside TS modules")
+    p.add_argument("--llm_head_dropout", type=float, default=_FIXED_DEFAULTS["llm_head_dropout"], help="dropout for output head")
+    p.add_argument("--llm_pred_activation", type=str, default=_FIXED_DEFAULTS["llm_pred_activation"], choices=["none", "sigmoid", "tanh"], help="optional activation after denorm")
+
+    # new: prompt knobs
+    p.add_argument("--llm_prompt_mode", type=str, default=_FIXED_DEFAULTS["llm_prompt_mode"], choices=["none", "dataset", "stats", "stats_short"])
+    p.add_argument("--llm_prompt_root", type=str, default=_FIXED_DEFAULTS["llm_prompt_root"], help="prompt bank directory")
+    p.add_argument("--llm_prompt_domain", type=str, default=_FIXED_DEFAULTS["llm_prompt_domain"], help="task domain tag")
+    p.add_argument("--llm_top_k_lags", type=int, default=_FIXED_DEFAULTS["llm_top_k_lags"], help="(stats prompt) top-k lags")
+
+    # new: feature mixer (optional)
+    p.add_argument("--llm_feature_mixer", type=str, default=_FIXED_DEFAULTS["llm_feature_mixer"], choices=["none", "identity", "mlp", "lowrank", "mix"], help="optional cross-feature mixer")
+    p.add_argument("--llm_mixer_rank", type=int, default=_FIXED_DEFAULTS["llm_mixer_rank"], help="mixer bottleneck rank")
 
     return p
 
