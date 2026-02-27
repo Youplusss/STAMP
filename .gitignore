@@ -5,3 +5,7 @@ expe
 *.pdf
 log
 *.zip
+# expe_branch contains large artifacts (ckpts/logs); keep ignored but allow tracking lightweight notes
+expe_branch
+!expe_branch/md/
+!expe_branch/md/*.md

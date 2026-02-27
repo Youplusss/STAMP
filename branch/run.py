@@ -29,7 +29,7 @@ if _REPO_ROOT not in sys.path:
 
 import torch
 
-from lib.metrics import masked_mse_loss
+from lib.metrics import build_pred_loss, masked_mse_loss
 from lib.paths import resolve_experiment_dirs
 from lib.utils import plot_history_pred
 from model.utils import init_seed, print_model_parameters
@@ -108,12 +108,56 @@ _FIXED_DEFAULTS = {
     "llm_dropout": 0.1,
     "llm_head_dropout": 0.0,
     "llm_pred_activation": "none",
+
+    # ---- v2: reprogramming prototype routing ----
+    "llm_proto_topk": 0,
+    "llm_proto_temp": 1.0,
+    "llm_proto_dropout": 0.0,
+    "llm_proto_entropy_weight": 0.0,
+    "llm_proto_usage_weight": 0.0,
+    "llm_proto_diversity_weight": 0.0,
+
+    # ---- v2: uncertainty head ----
+    "llm_head_type": "deterministic",  # deterministic | gaussian
+    "llm_sigma_min": 1e-3,
+    "llm_sigma_max": 10.0,
+
+    # ---- v2: aux loss global weight (e.g., prototype regs) ----
+    "llm_aux_loss_weight": 1.0,
     "llm_prompt_mode": "stats_short",
     "llm_prompt_root": "expe/prompt_bank",
     "llm_prompt_domain": "anomaly_detection",
     "llm_top_k_lags": 5,
     "llm_feature_mixer": "none",
     "llm_mixer_rank": 64,
+
+    # ---- TSAD-PaP++ (diag prompt + conditional soft-prefix) ----
+    "llm_diag_top_m": 3,
+    "llm_diag_prefix_len": 0,
+    "llm_diag_prefix_dropout": 0.0,
+    "llm_diag_prefix_share": True,
+    "llm_diag_enable_corr": False,
+    "llm_diag_corr_top_pairs": 2,
+    "llm_diag_enable_ms": True,
+    "llm_diag_ms_short_window": 3,
+    "llm_diag_ms_long_window": 7,
+    "llm_diag_ms_spike_thr": 1.5,
+    "llm_diag_jump_z": 3.0,
+    "llm_diag_drift_z": 1.5,
+    "llm_diag_stuck_ratio": 0.8,
+    "llm_diag_w_dev": 1.0,
+    "llm_diag_w_change": 1.0,
+    "llm_diag_w_trend": 0.5,
+    "llm_diag_w_stuck": 0.5,
+
+    # ---- Eval-align loss (TopK×Horizon) ----
+    "pred_loss_type": "mse",  # mse | nll | topk_mse | topk_nll | topk_mae | topk_huber | mix | mix_nll
+    "pred_topk": 1,
+    "pred_horizon_agg": "max",
+    "pred_feature_agg": "sum",
+    "pred_mix_alpha": 0.3,
+    "pred_mix_topk_base": "mse",  # mse | mae | huber | nll
+    "pred_huber_delta": 1.0,
 }
 
 
@@ -147,6 +191,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--gpu_id", default="0", type=str)
     p.add_argument("--log_dir", default="expe_branch", type=str)
     p.add_argument("--debug", default=False, type=eval)
+    p.add_argument(
+        "--debug_align",
+        default=False,
+        type=eval,
+        help="(v2) print an alignment checklist & one-time prompt/prefix debug logs",
+    )
 
     # select branch
     p.add_argument(
@@ -156,6 +206,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["llm_pred", "mamba_pred", "mamba_recon"],
         help="which single branch to train",
     )
+
+    # -------------------------------
+    # Short aliases (optional) to keep commands short
+    # -------------------------------
+    # These simply map to existing args. Use them if you want a shorter CLI.
+    p.add_argument("-d", "--dataset", dest="data", help="alias of --data")
+    p.add_argument("-g", "--gpu", dest="gpu_id", help="alias of --gpu_id")
+    p.add_argument("-o", "--out", dest="log_dir", help="alias of --log_dir")
+    p.add_argument("-e", dest="epochs", type=int, help="alias of --epochs")
+    p.add_argument("-b", dest="batch_size", type=int, help="alias of --batch_size")
 
     # dataset optional overrides
     p.add_argument("--train_file", default=None, type=str)
@@ -172,6 +232,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # training
     p.add_argument("--epochs", type=int, default=_FIXED_DEFAULTS["epochs"])
     p.add_argument("--batch_size", type=int, default=_FIXED_DEFAULTS["batch_size"])
+
+    # predictor loss (Eval-align)
+    p.add_argument(
+        "--pred_loss_type",
+        type=str,
+        default=_FIXED_DEFAULTS["pred_loss_type"],
+        choices=["mse", "nll", "topk_mse", "topk_nll", "topk_mae", "topk_huber", "mix", "mix_nll"],
+        help="predictor training loss (Eval-align TopK×Horizon)",
+    )
+    p.add_argument("--pred_topk", type=int, default=_FIXED_DEFAULTS["pred_topk"], help="top-k features for topk_* losses")
+    p.add_argument(
+        "--pred_horizon_agg",
+        type=str,
+        default=_FIXED_DEFAULTS["pred_horizon_agg"],
+        choices=["sum", "mean", "max"],
+        help="horizon aggregation inside topk_* losses",
+    )
+    p.add_argument(
+        "--pred_feature_agg",
+        type=str,
+        default=_FIXED_DEFAULTS["pred_feature_agg"],
+        choices=["sum", "mean", "max"],
+        help="aggregation over selected top-k features inside topk_* losses",
+    )
+    p.add_argument("--pred_mix_alpha", type=float, default=_FIXED_DEFAULTS["pred_mix_alpha"], help="alpha for mix loss")
+    p.add_argument(
+        "--pred_mix_topk_base",
+        type=str,
+        default=_FIXED_DEFAULTS["pred_mix_topk_base"],
+        choices=["mse", "mae", "huber", "nll"],
+        help="base loss for the TopK component in mix mode",
+    )
+    p.add_argument("--pred_huber_delta", type=float, default=_FIXED_DEFAULTS["pred_huber_delta"], help="delta for huber losses")
 
     # lighter-weight overrides when you need them
     p.add_argument("--seed", type=int, default=_FIXED_DEFAULTS["seed"])
@@ -206,11 +299,81 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--llm_head_dropout", type=float, default=_FIXED_DEFAULTS["llm_head_dropout"], help="dropout for output head")
     p.add_argument("--llm_pred_activation", type=str, default=_FIXED_DEFAULTS["llm_pred_activation"], choices=["none", "sigmoid", "tanh"], help="optional activation after denorm")
 
+    # (patched llm_time_llm) LLM output projection controls
+    p.add_argument(
+        "--llm_use_output_proj",
+        default=_FIXED_DEFAULTS["llm_use_output_proj"],
+        type=eval,
+        help="use an output projection (LLM hidden -> d_ff) before the TSAD head",
+    )
+    p.add_argument(
+        "--llm_out_proj_dropout",
+        type=float,
+        default=_FIXED_DEFAULTS["llm_out_proj_dropout"],
+        help="dropout used inside the output projection",
+    )
+
+    # ---- v2: reprogramming prototype routing (Time-LLM core) ----
+    p.add_argument("--llm_proto_topk", type=int, default=_FIXED_DEFAULTS["llm_proto_topk"], help="(v2) top-k prototypes per token/head (0 disables)")
+    p.add_argument("--llm_proto_temp", type=float, default=_FIXED_DEFAULTS["llm_proto_temp"], help="(v2) prototype attention temperature")
+    p.add_argument("--llm_proto_dropout", type=float, default=_FIXED_DEFAULTS["llm_proto_dropout"], help="(v2) prototype dropout before softmax")
+    p.add_argument("--llm_proto_entropy_weight", type=float, default=_FIXED_DEFAULTS["llm_proto_entropy_weight"], help="(v2) entropy penalty weight")
+    p.add_argument("--llm_proto_usage_weight", type=float, default=_FIXED_DEFAULTS["llm_proto_usage_weight"], help="(v2) usage KL-to-uniform weight")
+    p.add_argument("--llm_proto_diversity_weight", type=float, default=_FIXED_DEFAULTS["llm_proto_diversity_weight"], help="(v2) prototype diversity weight")
+
+    # ---- v2: uncertainty-aware output head ----
+    p.add_argument(
+        "--llm_head_type",
+        type=str,
+        default=_FIXED_DEFAULTS["llm_head_type"],
+        choices=["deterministic", "gaussian"],
+        help="(v2) output head type",
+    )
+    p.add_argument("--llm_sigma_min", type=float, default=_FIXED_DEFAULTS["llm_sigma_min"], help="(v2) min sigma clamp (real scale)")
+    p.add_argument("--llm_sigma_max", type=float, default=_FIXED_DEFAULTS["llm_sigma_max"], help="(v2) max sigma clamp (real scale)")
+
+    # ---- v2: global weight for model-provided aux_loss ----
+    p.add_argument("--llm_aux_loss_weight", type=float, default=_FIXED_DEFAULTS["llm_aux_loss_weight"], help="(v2) multiplier for pred_model.aux_loss")
+
     # new: prompt knobs
-    p.add_argument("--llm_prompt_mode", type=str, default=_FIXED_DEFAULTS["llm_prompt_mode"], choices=["none", "dataset", "stats", "stats_short"])
+    p.add_argument(
+        "--llm_prompt_mode",
+        type=str,
+        default=_FIXED_DEFAULTS["llm_prompt_mode"],
+        choices=["none", "dataset", "stats", "stats_short", "tsad_short", "tsad", "tsad_hybrid"],
+    )
     p.add_argument("--llm_prompt_root", type=str, default=_FIXED_DEFAULTS["llm_prompt_root"], help="prompt bank directory")
     p.add_argument("--llm_prompt_domain", type=str, default=_FIXED_DEFAULTS["llm_prompt_domain"], help="task domain tag")
     p.add_argument("--llm_top_k_lags", type=int, default=_FIXED_DEFAULTS["llm_top_k_lags"], help="(stats prompt) top-k lags")
+    p.add_argument("--llm_prompt_max_length", type=int, default=_FIXED_DEFAULTS["llm_prompt_max_length"], help="max prompt tokens (will be clamped by LLM context)")
+
+    # TSAD-PaP++ knobs
+    p.add_argument("--llm_diag_top_m", type=int, default=_FIXED_DEFAULTS["llm_diag_top_m"], help="top-M suspect variables per window")
+    p.add_argument("--llm_diag_prefix_len", type=int, default=_FIXED_DEFAULTS["llm_diag_prefix_len"], help="diag soft-prefix token length (0 disables)")
+    p.add_argument("--llm_diag_prefix_dropout", type=float, default=_FIXED_DEFAULTS["llm_diag_prefix_dropout"], help="dropout on diag soft-prefix")
+    p.add_argument("--llm_diag_prefix_share", default=_FIXED_DEFAULTS["llm_diag_prefix_share"], type=eval, help="share diag prefix across channels in patch_mode=channel")
+    p.add_argument("--llm_diag_enable_corr", default=_FIXED_DEFAULTS["llm_diag_enable_corr"], type=eval, help="add correlation-break hints (text + vector)")
+    p.add_argument("--llm_diag_corr_top_pairs", type=int, default=_FIXED_DEFAULTS["llm_diag_corr_top_pairs"], help="how many corr-break pairs to show")
+    p.add_argument("--llm_diag_enable_ms", default=_FIXED_DEFAULTS["llm_diag_enable_ms"], type=eval, help="add multi-scale hints (spike-like vs drift-like)")
+    p.add_argument("--llm_diag_ms_short_window", type=int, default=_FIXED_DEFAULTS["llm_diag_ms_short_window"], help="short MA window for multi-scale")
+    p.add_argument("--llm_diag_ms_long_window", type=int, default=_FIXED_DEFAULTS["llm_diag_ms_long_window"], help="long MA window for multi-scale")
+    p.add_argument("--llm_diag_ms_spike_thr", type=float, default=_FIXED_DEFAULTS["llm_diag_ms_spike_thr"], help="ratio threshold for spike-like")
+    p.add_argument("--llm_diag_jump_z", type=float, default=_FIXED_DEFAULTS["llm_diag_jump_z"], help="z threshold for jump type")
+    p.add_argument("--llm_diag_drift_z", type=float, default=_FIXED_DEFAULTS["llm_diag_drift_z"], help="z threshold for drift type")
+    p.add_argument("--llm_diag_stuck_ratio", type=float, default=_FIXED_DEFAULTS["llm_diag_stuck_ratio"], help="ratio threshold for stuck type")
+    p.add_argument("--llm_diag_w_dev", type=float, default=_FIXED_DEFAULTS["llm_diag_w_dev"], help="weight for deviation score")
+    p.add_argument("--llm_diag_w_change", type=float, default=_FIXED_DEFAULTS["llm_diag_w_change"], help="weight for change score")
+    p.add_argument("--llm_diag_w_trend", type=float, default=_FIXED_DEFAULTS["llm_diag_w_trend"], help="weight for trend score")
+    p.add_argument("--llm_diag_w_stuck", type=float, default=_FIXED_DEFAULTS["llm_diag_w_stuck"], help="weight for stuck score")
+
+    # RAG-PaP knobs (optional)
+    p.add_argument("--llm_rag_mode", type=str, default=_FIXED_DEFAULTS["llm_rag_mode"], choices=["none", "knn", "soft"], help="RAG mode")
+    p.add_argument("--llm_rag_memory", type=str, default=_FIXED_DEFAULTS["llm_rag_memory"], help="path to RAG memory (.pth)")
+    p.add_argument("--llm_rag_topk", type=int, default=_FIXED_DEFAULTS["llm_rag_topk"], help="RAG top-k")
+    p.add_argument("--llm_rag_max_items", type=int, default=_FIXED_DEFAULTS["llm_rag_max_items"], help="cap memory items")
+    p.add_argument("--llm_rag_seed", type=int, default=_FIXED_DEFAULTS["llm_rag_seed"], help="RAG seed")
+    p.add_argument("--llm_rag_prefix_len", type=int, default=_FIXED_DEFAULTS["llm_rag_prefix_len"], help="soft-RAG prefix length")
+    p.add_argument("--llm_rag_prefix_dropout", type=float, default=_FIXED_DEFAULTS["llm_rag_prefix_dropout"], help="soft-RAG prefix dropout")
 
     # new: feature mixer (optional)
     p.add_argument("--llm_feature_mixer", type=str, default=_FIXED_DEFAULTS["llm_feature_mixer"], choices=["none", "identity", "mlp", "lowrank", "mix"], help="optional cross-feature mixer")
@@ -345,10 +508,82 @@ def _canonicalize_llm_model_args(args):
         args.llm_backend = "llama"
 
 
+def _print_alignment_check(args, stage: str = "train"):
+    """Print a compact alignment checklist (<=10 items).
+
+    This is meant to help you verify that *baseline* and *new variants* are truly
+    comparable (seed, shapes, prompt/prefix lengths, loss/score settings, etc.).
+    """
+
+    items = {
+        "stage": stage,
+        "data": getattr(args, "data", None),
+        "seed": getattr(args, "seed", None),
+        "window_size": getattr(args, "window_size", None),
+        "n_pred": getattr(args, "n_pred", None),
+        "down_len": getattr(args, "down_len", None),
+        "pred_loss": getattr(args, "pred_loss_type", None),
+        "pred_topk": getattr(args, "pred_topk", None),
+        "horizon_agg": getattr(args, "pred_horizon_agg", None),
+        "feature_agg": getattr(args, "pred_feature_agg", None),
+        "llm_model": getattr(args, "llm_model", None),
+        "llm_backend": getattr(args, "llm_backend", None),
+        "llm_layers": getattr(args, "llm_layers", None),
+        "patch_mode": getattr(args, "llm_patch_mode", None),
+        "patch_len": getattr(args, "llm_patch_len", None),
+        "stride": getattr(args, "llm_stride", None),
+        "prompt_mode": getattr(args, "llm_prompt_mode", None),
+        "prompt_max_len": getattr(args, "llm_prompt_max_length", None),
+        "diag_prefix_len": getattr(args, "llm_diag_prefix_len", None),
+        "rag_mode": getattr(args, "llm_rag_mode", None),
+        "proto_topk": getattr(args, "llm_proto_topk", None),
+        "proto_temp": getattr(args, "llm_proto_temp", None),
+        "head_type": getattr(args, "llm_head_type", None),
+    }
+
+    keys = [
+        "stage",
+        "data",
+        "seed",
+        "window_size",
+        "n_pred",
+        "down_len",
+        "pred_loss",
+        "pred_topk",
+        "horizon_agg",
+        "feature_agg",
+        "llm_model",
+        "llm_backend",
+        "llm_layers",
+        "patch_mode",
+        "patch_len",
+        "stride",
+        "prompt_mode",
+        "prompt_max_len",
+        "diag_prefix_len",
+        "rag_mode",
+        "proto_topk",
+        "proto_temp",
+        "head_type",
+    ]
+
+    print("\n[ALIGN-CHECK] Key settings")
+    for k in keys:
+        print(f"  - {k}: {items.get(k)}")
+    print(
+        "  - note: prompt/prefix actual lengths + llm_max_positions + masks are printed by model when --debug_align=True\n"
+    )
+
+
 def main():
     args = build_arg_parser().parse_args()
     _apply_fixed_defaults(args)
     _canonicalize_llm_model_args(args)
+
+    if bool(getattr(args, "debug_align", False)):
+        # one-time model-side prompt/prefix debugging
+        os.environ["LLM_TSAD_DEBUG_PROMPT"] = "1"
+        _print_alignment_check(args, stage="train")
 
     # make a readable model name
     args.model = f"branch_{args.branch}"
@@ -406,7 +641,16 @@ def main():
             raise ValueError("Predictor has no trainable parameters")
 
         pred_opt = torch.optim.Adam(pred_params, lr=args.pred_lr_init, eps=1e-8, weight_decay=float(args.pred_weight_decay))
-        loss_fn = masked_mse_loss(mask_value=-0.01)
+        loss_fn = build_pred_loss(
+            pred_loss_type=str(getattr(args, 'pred_loss_type', 'mse')),
+            mask_value=-0.01,
+            topk=int(getattr(args, 'pred_topk', 1)),
+            horizon_agg=str(getattr(args, 'pred_horizon_agg', 'max')),
+            feature_agg=str(getattr(args, 'pred_feature_agg', 'sum')),
+            huber_delta=float(getattr(args, 'pred_huber_delta', 1.0)),
+            mix_alpha=float(getattr(args, 'pred_mix_alpha', 0.3)),
+            mix_topk_base=str(getattr(args, 'pred_mix_topk_base', 'mse')),
+        )
 
         print_model_parameters(pred_model)
 

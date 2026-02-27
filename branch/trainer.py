@@ -134,6 +134,14 @@ class PredOnlyTrainer:
             self.pred_optimizer.zero_grad(set_to_none=True)
             out, tgt = self._forward(batch, mas=mas, training=True)
             loss = self.pred_loss(out, tgt)
+
+            # ---- v2: auxiliary loss from model (e.g., prototype routing regularizers) ----
+            aux = getattr(self.pred_model, "aux_loss", None)
+            aux_w = float(getattr(self.args, "llm_aux_loss_weight", 1.0))
+            if aux is not None and aux_w > 0.0:
+                if not torch.is_tensor(aux):
+                    aux = torch.tensor(float(aux), device=loss.device)
+                loss = loss + aux_w * aux
             loss.backward()
 
             if bool(getattr(self.args, "grad_clip", False)):

@@ -92,7 +92,53 @@ _FIXED_DEFAULTS = {
     "llm_out_proj_dropout": 0.0,
     "llm_rag_prefix_len": 4,
     "llm_rag_prefix_dropout": 0.0,
-    # ...existing code...
+
+    # ---- v2: reprogramming prototype routing ----
+    "llm_proto_topk": 0,
+    "llm_proto_temp": 1.0,
+    "llm_proto_dropout": 0.0,
+    "llm_proto_entropy_weight": 0.0,
+    "llm_proto_usage_weight": 0.0,
+    "llm_proto_diversity_weight": 0.0,
+
+    # ---- v2: uncertainty head ----
+    "llm_head_type": "deterministic",
+    "llm_sigma_min": 1e-3,
+    "llm_sigma_max": 10.0,
+
+    # ---- v2: aux loss weight (training only; parsed for reproducibility) ----
+    "llm_aux_loss_weight": 1.0,
+
+    # ---- v2: evaluation score type for llm_pred (test-only) ----
+    "llm_score_type": "pred",  # pred | zscore | nll
+
+    # TSAD-PaP++
+    "llm_diag_top_m": 3,
+    "llm_diag_prefix_len": 0,
+    "llm_diag_prefix_dropout": 0.0,
+    "llm_diag_prefix_share": True,
+    "llm_diag_enable_corr": False,
+    "llm_diag_corr_top_pairs": 2,
+    "llm_diag_enable_ms": True,
+    "llm_diag_ms_short_window": 3,
+    "llm_diag_ms_long_window": 7,
+    "llm_diag_ms_spike_thr": 1.5,
+    "llm_diag_jump_z": 3.0,
+    "llm_diag_drift_z": 1.5,
+    "llm_diag_stuck_ratio": 0.8,
+    "llm_diag_w_dev": 1.0,
+    "llm_diag_w_change": 1.0,
+    "llm_diag_w_trend": 0.5,
+    "llm_diag_w_stuck": 0.5,
+
+    # Eval-align loss args (parsed for config reproducibility; not used in testing)
+    "pred_loss_type": "mse",  # mse | nll | topk_mse | topk_nll | topk_mae | topk_huber | mix | mix_nll
+    "pred_topk": 1,
+    "pred_horizon_agg": "max",
+    "pred_feature_agg": "sum",
+    "pred_mix_alpha": 0.3,
+    "pred_mix_topk_base": "mse",  # mse | mae | huber | nll
+    "pred_huber_delta": 1.0,
 }
 
 
@@ -139,6 +185,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--gpu_id", default="0", type=str)
     p.add_argument("--log_dir", default="expe_branch", type=str)
     p.add_argument("--debug", default=False, type=eval)
+    p.add_argument(
+        "--debug_align",
+        default=False,
+        type=eval,
+        help="(v2) print an alignment checklist & one-time prompt/prefix debug logs",
+    )
 
     p.add_argument(
         "--branch",
@@ -153,6 +205,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # dataset optional overrides
     p.add_argument("--train_file", default=None, type=str)
     p.add_argument("--test_file", default=None, type=str)
+
+    # Sequence shape (MUST match training, otherwise checkpoint head shapes mismatch)
+    p.add_argument("--window_size", type=int, default=_FIXED_DEFAULTS.get("window_size", 15))
+    p.add_argument("--n_pred", type=int, default=_FIXED_DEFAULTS.get("n_pred", 3))
+    p.add_argument("--in_channels", type=int, default=_FIXED_DEFAULTS.get("in_channels", 1))
+    p.add_argument("--out_channels", type=int, default=_FIXED_DEFAULTS.get("out_channels", 1))
 
     # Data/downsample knobs (optional; defaults match internal fixed defaults)
     p.add_argument("--val_ratio", type=float, default=_FIXED_DEFAULTS["val_ratio"])
@@ -189,15 +247,93 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--llm_head_dropout", type=float, default=_FIXED_DEFAULTS.get("llm_head_dropout", 0.0))
     p.add_argument("--llm_pred_activation", type=str, default=_FIXED_DEFAULTS.get("llm_pred_activation", "none"), choices=["none", "sigmoid", "tanh"])
 
+    # (patched llm_time_llm) LLM output projection controls (keep in sync with branch/run.py)
+    p.add_argument(
+        "--llm_use_output_proj",
+        default=_FIXED_DEFAULTS.get("llm_use_output_proj", True),
+        type=eval,
+        help="use an output projection (LLM hidden -> d_ff) before the TSAD head",
+    )
+    p.add_argument(
+        "--llm_out_proj_dropout",
+        type=float,
+        default=_FIXED_DEFAULTS.get("llm_out_proj_dropout", 0.0),
+        help="dropout used inside the output projection",
+    )
+
+    # ---- v2: reprogramming prototype routing (parsed for consistent model build) ----
+    p.add_argument("--llm_proto_topk", type=int, default=_FIXED_DEFAULTS.get("llm_proto_topk", 0))
+    p.add_argument("--llm_proto_temp", type=float, default=_FIXED_DEFAULTS.get("llm_proto_temp", 1.0))
+    p.add_argument("--llm_proto_dropout", type=float, default=_FIXED_DEFAULTS.get("llm_proto_dropout", 0.0))
+    p.add_argument("--llm_proto_entropy_weight", type=float, default=_FIXED_DEFAULTS.get("llm_proto_entropy_weight", 0.0))
+    p.add_argument("--llm_proto_usage_weight", type=float, default=_FIXED_DEFAULTS.get("llm_proto_usage_weight", 0.0))
+    p.add_argument("--llm_proto_diversity_weight", type=float, default=_FIXED_DEFAULTS.get("llm_proto_diversity_weight", 0.0))
+
+    # ---- v2: uncertainty head ----
+    p.add_argument("--llm_head_type", type=str, default=_FIXED_DEFAULTS.get("llm_head_type", "deterministic"), choices=["deterministic", "gaussian"])
+    p.add_argument("--llm_sigma_min", type=float, default=_FIXED_DEFAULTS.get("llm_sigma_min", 1e-3))
+    p.add_argument("--llm_sigma_max", type=float, default=_FIXED_DEFAULTS.get("llm_sigma_max", 10.0))
+
+    # training-only (parsed for reproducibility)
+    p.add_argument("--llm_aux_loss_weight", type=float, default=_FIXED_DEFAULTS.get("llm_aux_loss_weight", 1.0))
+
     # new: prompt knobs
-    p.add_argument("--llm_prompt_mode", type=str, default=_FIXED_DEFAULTS.get("llm_prompt_mode", "stats_short"), choices=["none", "dataset", "stats", "stats_short"])
+    p.add_argument(
+        "--llm_prompt_mode",
+        type=str,
+        default=_FIXED_DEFAULTS.get("llm_prompt_mode", "stats_short"),
+        choices=["none", "dataset", "stats", "stats_short", "tsad_short", "tsad", "tsad_hybrid"],
+    )
     p.add_argument("--llm_prompt_root", type=str, default=_FIXED_DEFAULTS.get("llm_prompt_root", "expe/prompt_bank"))
     p.add_argument("--llm_prompt_domain", type=str, default=_FIXED_DEFAULTS.get("llm_prompt_domain", "anomaly_detection"))
     p.add_argument("--llm_top_k_lags", type=int, default=_FIXED_DEFAULTS.get("llm_top_k_lags", 5))
+    p.add_argument("--llm_prompt_max_length", type=int, default=_FIXED_DEFAULTS.get("llm_prompt_max_length", 512))
+
+    # TSAD-PaP++ knobs (must be identical to branch/run.py)
+    p.add_argument("--llm_diag_top_m", type=int, default=_FIXED_DEFAULTS.get("llm_diag_top_m", 3))
+    p.add_argument("--llm_diag_prefix_len", type=int, default=_FIXED_DEFAULTS.get("llm_diag_prefix_len", 0))
+    p.add_argument("--llm_diag_prefix_dropout", type=float, default=_FIXED_DEFAULTS.get("llm_diag_prefix_dropout", 0.0))
+    p.add_argument("--llm_diag_prefix_share", default=_FIXED_DEFAULTS.get("llm_diag_prefix_share", True), type=eval)
+    p.add_argument("--llm_diag_enable_corr", default=_FIXED_DEFAULTS.get("llm_diag_enable_corr", False), type=eval)
+    p.add_argument("--llm_diag_corr_top_pairs", type=int, default=_FIXED_DEFAULTS.get("llm_diag_corr_top_pairs", 2))
+    p.add_argument("--llm_diag_enable_ms", default=_FIXED_DEFAULTS.get("llm_diag_enable_ms", True), type=eval)
+    p.add_argument("--llm_diag_ms_short_window", type=int, default=_FIXED_DEFAULTS.get("llm_diag_ms_short_window", 3))
+    p.add_argument("--llm_diag_ms_long_window", type=int, default=_FIXED_DEFAULTS.get("llm_diag_ms_long_window", 7))
+    p.add_argument("--llm_diag_ms_spike_thr", type=float, default=_FIXED_DEFAULTS.get("llm_diag_ms_spike_thr", 1.5))
+    p.add_argument("--llm_diag_jump_z", type=float, default=_FIXED_DEFAULTS.get("llm_diag_jump_z", 3.0))
+    p.add_argument("--llm_diag_drift_z", type=float, default=_FIXED_DEFAULTS.get("llm_diag_drift_z", 1.5))
+    p.add_argument("--llm_diag_stuck_ratio", type=float, default=_FIXED_DEFAULTS.get("llm_diag_stuck_ratio", 0.8))
+    p.add_argument("--llm_diag_w_dev", type=float, default=_FIXED_DEFAULTS.get("llm_diag_w_dev", 1.0))
+    p.add_argument("--llm_diag_w_change", type=float, default=_FIXED_DEFAULTS.get("llm_diag_w_change", 1.0))
+    p.add_argument("--llm_diag_w_trend", type=float, default=_FIXED_DEFAULTS.get("llm_diag_w_trend", 0.5))
+    p.add_argument("--llm_diag_w_stuck", type=float, default=_FIXED_DEFAULTS.get("llm_diag_w_stuck", 0.5))
 
     # new: feature mixer (optional)
     p.add_argument("--llm_feature_mixer", type=str, default=_FIXED_DEFAULTS.get("llm_feature_mixer", "none"), choices=["none", "identity", "mlp", "lowrank", "mix"])
     p.add_argument("--llm_mixer_rank", type=int, default=_FIXED_DEFAULTS.get("llm_mixer_rank", 64))
+
+    # RAG knobs (optional; keep in sync with branch/run.py)
+    p.add_argument("--llm_rag_mode", type=str, default=_FIXED_DEFAULTS.get("llm_rag_mode", "none"), choices=["none", "knn", "soft"])
+    p.add_argument("--llm_rag_memory", type=str, default=_FIXED_DEFAULTS.get("llm_rag_memory", ""))
+    p.add_argument("--llm_rag_topk", type=int, default=_FIXED_DEFAULTS.get("llm_rag_topk", 3))
+    p.add_argument("--llm_rag_max_items", type=int, default=_FIXED_DEFAULTS.get("llm_rag_max_items", 10000))
+    p.add_argument("--llm_rag_seed", type=int, default=_FIXED_DEFAULTS.get("llm_rag_seed", 42))
+    p.add_argument("--llm_rag_prefix_len", type=int, default=_FIXED_DEFAULTS.get("llm_rag_prefix_len", 4))
+    p.add_argument("--llm_rag_prefix_dropout", type=float, default=_FIXED_DEFAULTS.get("llm_rag_prefix_dropout", 0.0))
+
+    # predictor loss args (Eval-align) -- parsed for reproducibility; not used in testing
+    p.add_argument(
+        "--pred_loss_type",
+        type=str,
+        default=_FIXED_DEFAULTS.get("pred_loss_type", "mse"),
+        choices=["mse", "nll", "topk_mse", "topk_nll", "topk_mae", "topk_huber", "mix", "mix_nll"],
+    )
+    p.add_argument("--pred_topk", type=int, default=_FIXED_DEFAULTS.get("pred_topk", 1))
+    p.add_argument("--pred_horizon_agg", type=str, default=_FIXED_DEFAULTS.get("pred_horizon_agg", "max"), choices=["sum", "mean", "max"])
+    p.add_argument("--pred_feature_agg", type=str, default=_FIXED_DEFAULTS.get("pred_feature_agg", "sum"), choices=["sum", "mean", "max"])
+    p.add_argument("--pred_mix_alpha", type=float, default=_FIXED_DEFAULTS.get("pred_mix_alpha", 0.3))
+    p.add_argument("--pred_mix_topk_base", type=str, default=_FIXED_DEFAULTS.get("pred_mix_topk_base", "mse"), choices=["mse", "mae", "huber", "nll"])
+    p.add_argument("--pred_huber_delta", type=float, default=_FIXED_DEFAULTS.get("pred_huber_delta", 1.0))
 
     # evaluation params (keep but optional)
     p.add_argument("--search_steps", type=int, default=_FIXED_DEFAULTS["search_steps"])
@@ -206,6 +342,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--test_gamma", type=float, default=0.0)
     p.add_argument("--test_topk", type=int, default=_FIXED_DEFAULTS["test_topk"])
     p.add_argument("--test_topk_agg", type=str, default=_FIXED_DEFAULTS["test_topk_agg"], choices=["sum", "mean", "max"])
+
+    # ---- v2: llm_pred score type (only affects llm_pred evaluation) ----
+    p.add_argument(
+        "--llm_score_type",
+        type=str,
+        default=_FIXED_DEFAULTS.get("llm_score_type", "pred"),
+        choices=["pred", "zscore", "nll"],
+        help="(v2) how to convert (mu, sigma) into a score stream for STAMP evaluate",
+    )
 
     return p
 
@@ -261,13 +406,37 @@ def _score_pred_only(args, pred_model, data_loader, scaler) -> tuple[np.ndarray,
                     .to(batch.device)
                 )
 
-            # score per node: mean over pred_len and channels
-            se = (output - target) ** 2  # [B, n_pred, N, C]
-            node_score = se.mean(dim=(1, 3))  # [B, N]
-            scores.append(node_score.detach().cpu().numpy())
+            # ---- v2: handle gaussian head outputs + score stream options ----
+            score_type = str(getattr(args, "llm_score_type", "pred") or "pred").lower()
 
-            preds.append(output.reshape(-1, args.n_pred, args.nnodes * args.out_channels).detach().cpu().numpy())
-            gts.append(target.reshape(-1, args.n_pred, args.nnodes * args.out_channels).detach().cpu().numpy())
+            if isinstance(output, (tuple, list)):
+                mu, log_var = output
+                eps = 1e-8
+                if score_type == "zscore":
+                    sigma = torch.exp(0.5 * log_var).clamp(min=float(getattr(args, "llm_sigma_min", 1e-3)))
+                    pred_for_eval = target + (mu - target) / (sigma + eps)
+                    gt_for_eval = target
+                    node_score = ((mu - target).abs() / (sigma + eps)).mean(dim=(1, 3))
+                elif score_type == "nll":
+                    inv_var = torch.exp(-log_var)
+                    nll = 0.5 * ((mu - target) ** 2 * inv_var + log_var)
+                    pred_for_eval = nll
+                    gt_for_eval = torch.zeros_like(nll)
+                    node_score = nll.mean(dim=(1, 3))
+                else:  # "pred"
+                    pred_for_eval = mu
+                    gt_for_eval = target
+                    se = (mu - target) ** 2
+                    node_score = se.mean(dim=(1, 3))
+            else:
+                pred_for_eval = output
+                gt_for_eval = target
+                se = (output - target) ** 2
+                node_score = se.mean(dim=(1, 3))
+
+            scores.append(node_score.detach().cpu().numpy())
+            preds.append(pred_for_eval.reshape(-1, args.n_pred, args.nnodes * args.out_channels).detach().cpu().numpy())
+            gts.append(gt_for_eval.reshape(-1, args.n_pred, args.nnodes * args.out_channels).detach().cpu().numpy())
 
     node_scores = np.concatenate(scores, axis=0) if scores else np.zeros((0, args.nnodes), dtype=np.float32)
     preds = np.concatenate(preds, axis=0) if preds else np.zeros((0, args.n_pred, args.nnodes * args.out_channels), dtype=np.float32)
@@ -455,6 +624,67 @@ def _canonicalize_llm_model_args(args):
         args.llm_backend = "llama"
 
 
+def _print_alignment_check(args, stage: str = "test"):
+    """Print a compact alignment checklist (<=10 items)."""
+
+    items = {
+        "stage": stage,
+        "data": getattr(args, "data", None),
+        "seed": getattr(args, "seed", None),
+        "window_size": getattr(args, "window_size", None),
+        "n_pred": getattr(args, "n_pred", None),
+        "down_len": getattr(args, "down_len", None),
+        "test_topk": getattr(args, "test_topk", None),
+        "test_topk_agg": getattr(args, "test_topk_agg", None),
+        "stamp_option": 2,  # get_final_result(..., option=2)
+        "llm_score_type": getattr(args, "llm_score_type", None),
+        "llm_model": getattr(args, "llm_model", None),
+        "llm_backend": getattr(args, "llm_backend", None),
+        "llm_layers": getattr(args, "llm_layers", None),
+        "patch_mode": getattr(args, "llm_patch_mode", None),
+        "patch_len": getattr(args, "llm_patch_len", None),
+        "stride": getattr(args, "llm_stride", None),
+        "prompt_mode": getattr(args, "llm_prompt_mode", None),
+        "prompt_max_len": getattr(args, "llm_prompt_max_length", None),
+        "diag_prefix_len": getattr(args, "llm_diag_prefix_len", None),
+        "proto_topk": getattr(args, "llm_proto_topk", None),
+        "proto_temp": getattr(args, "llm_proto_temp", None),
+        "head_type": getattr(args, "llm_head_type", None),
+    }
+
+    keys = [
+        "stage",
+        "data",
+        "seed",
+        "window_size",
+        "n_pred",
+        "down_len",
+        "test_topk",
+        "test_topk_agg",
+        "stamp_option",
+        "llm_score_type",
+        "llm_model",
+        "llm_backend",
+        "llm_layers",
+        "patch_mode",
+        "patch_len",
+        "stride",
+        "prompt_mode",
+        "prompt_max_len",
+        "diag_prefix_len",
+        "proto_topk",
+        "proto_temp",
+        "head_type",
+    ]
+
+    print("\n[ALIGN-CHECK] Key settings")
+    for k in keys:
+        print(f"  - {k}: {items.get(k)}")
+    print(
+        "  - note: prompt/prefix actual lengths + llm_max_positions + masks are printed by model when --debug_align=True\n"
+    )
+
+
 def _to_eval_3d_layout(x_windows: np.ndarray) -> np.ndarray:
     """Ensure arrays follow evaluate.py expected layout: [samples, window_len, features]."""
     if x_windows.ndim != 3:
@@ -467,6 +697,10 @@ def main():
     _apply_fixed_defaults(args)
     _apply_branch_default_weights(args)
     _canonicalize_llm_model_args(args)
+
+    if bool(getattr(args, "debug_align", False)):
+        os.environ["LLM_TSAD_DEBUG_PROMPT"] = "1"
+        _print_alignment_check(args, stage="test")
 
     args.model = f"branch_{args.branch}"
     os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu_id

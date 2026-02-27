@@ -32,7 +32,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -295,15 +295,47 @@ class CrossVariablePatchEmbeddingV2(nn.Module):
 
 
 class ReprogrammingLayer(nn.Module):
-    """Align time-series token space to LLM embedding space via cross-attention."""
+    """Align time-series token space to LLM embedding space via cross-attention.
 
-    def __init__(self, d_model: int, n_heads: int, d_keys: Optional[int] = None, d_llm: Optional[int] = None, attn_dropout: float = 0.1):
+    v2 additions:
+      - sparse prototype routing (top-k over text prototypes)
+      - temperature scaling & prototype dropout
+      - explainable regularizers (entropy / usage / diversity)
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        d_keys: Optional[int] = None,
+        d_llm: Optional[int] = None,
+        attn_dropout: float = 0.1,
+        *,
+        proto_topk: int = 0,
+        proto_temp: float = 1.0,
+        proto_dropout: float = 0.0,
+        proto_entropy_weight: float = 0.0,
+        proto_usage_weight: float = 0.0,
+        proto_diversity_weight: float = 0.0,
+    ):
         super().__init__()
         d_keys = d_keys or (d_model // n_heads)
         d_llm = d_llm or d_model
         self.n_heads = int(n_heads)
         self.d_keys = int(d_keys)
         self.d_llm = int(d_llm)
+
+        # --- v2: sparse prototype routing & regularization ---
+        self.proto_topk = int(proto_topk)
+        self.proto_temp = float(proto_temp)
+        self.proto_dropout = float(proto_dropout)
+        self.proto_entropy_weight = float(proto_entropy_weight)
+        self.proto_usage_weight = float(proto_usage_weight)
+        self.proto_diversity_weight = float(proto_diversity_weight)
+
+        # cached for debugging / aux loss
+        self.last_attn: Optional[torch.Tensor] = None
+        self.last_aux_loss: Optional[torch.Tensor] = None
 
         self.query_projection = nn.Linear(d_model, self.d_keys * self.n_heads)
         self.key_projection = nn.Linear(self.d_llm, self.d_keys * self.n_heads)
@@ -328,8 +360,64 @@ class ReprogrammingLayer(nn.Module):
 
         scale = 1.0 / math.sqrt(q.shape[-1])
         scores = torch.einsum("blhd,shd->bhls", q, k) * scale
+
+        # temperature (lower -> sharper)
+        temp = max(1e-4, float(self.proto_temp))
+        scores = scores / temp
+
+        # prototype dropout (drop whole prototypes before softmax)
+        if self.proto_dropout > 0.0 and self.training:
+            # same mask across batch & time to avoid noisy routing
+            drop_mask = torch.rand((1, H, 1, S), device=scores.device) < float(self.proto_dropout)
+            scores = scores.masked_fill(drop_mask, -1e9)
+
+        # top-k sparse routing
+        if self.proto_topk and int(self.proto_topk) > 0 and int(self.proto_topk) < S:
+            k_top = int(self.proto_topk)
+            topv, topi = torch.topk(scores, k=k_top, dim=-1, largest=True)
+            masked = torch.full_like(scores, -1e9)
+            masked.scatter_(-1, topi, topv)
+            scores = masked
+
         attn = torch.softmax(scores, dim=-1)
         attn = self.dropout(attn)
+
+        # cache attention for debugging & aux regularization
+        self.last_attn = attn
+
+        # --- v2: aux regularization losses ---
+        aux = None
+        if (self.proto_entropy_weight > 0.0) or (self.proto_usage_weight > 0.0) or (self.proto_diversity_weight > 0.0):
+            eps = 1e-8
+            aux_terms: list[torch.Tensor] = []
+
+            # (1) entropy penalty: encourage sharp routing (sparse-like)
+            if self.proto_entropy_weight > 0.0:
+                ent = (-attn * torch.log(attn + eps)).sum(dim=-1)  # [B,H,L]
+                ent = ent.mean()
+                aux_terms.append(float(self.proto_entropy_weight) * ent)
+
+            # (2) usage regularization: prevent prototype collapse (encourage head-wise uniform usage)
+            if self.proto_usage_weight > 0.0:
+                usage = attn.mean(dim=(0, 2))  # [H,S]
+                usage = usage / (usage.sum(dim=-1, keepdim=True) + eps)
+                uniform = torch.full_like(usage, 1.0 / float(S))
+                kl = (usage * (torch.log(usage + eps) - torch.log(uniform + eps))).sum(dim=-1).mean()
+                aux_terms.append(float(self.proto_usage_weight) * kl)
+
+            # (3) prototype diversity: penalize high cosine similarity among prototypes
+            if self.proto_diversity_weight > 0.0:
+                # source_embedding: [S, d_llm]
+                p = F.normalize(source_embedding, dim=-1)
+                gram = p @ p.t()  # [S,S]
+                off = gram - torch.eye(S, device=gram.device, dtype=gram.dtype)
+                div = (off ** 2).mean()
+                aux_terms.append(float(self.proto_diversity_weight) * div)
+
+            aux = torch.stack(aux_terms).sum() if aux_terms else None
+
+        self.last_aux_loss = aux
+
         out = torch.einsum("bhls,shd->blhd", attn, v)
         out = out.reshape(B, L, -1)
         return self.out_projection(out)
@@ -381,6 +469,58 @@ class MultivarFlattenHead(nn.Module):
         return z.view(z.shape[0], self.pred_len, self.enc_in)
 
 
+class GaussianFlattenHead(nn.Module):
+    """Per-variable Gaussian head (channel-independent mode).
+
+    Returns:
+      mu      : [B, C, target_window]
+      log_var : [B, C, target_window]
+    """
+
+    def __init__(self, nf: int, target_window: int, head_dropout: float = 0.0):
+        super().__init__()
+        self.flatten = nn.Flatten(start_dim=-2)
+        self.linear = nn.Linear(nf, target_window * 2)
+        self.dropout = nn.Dropout(head_dropout)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        z = self.flatten(x)  # [B, C, nf]
+        if z.dtype != self.linear.weight.dtype:
+            z = z.to(dtype=self.linear.weight.dtype)
+        z = self.linear(z)
+        z = self.dropout(z)
+        mu, log_var = torch.chunk(z, chunks=2, dim=-1)
+        return mu, log_var
+
+
+class GaussianMultivarFlattenHead(nn.Module):
+    """Cross-variable Gaussian head (multivar patch mode).
+
+    Input:  ts_out [B, d_ff, patch_nums]
+    Output: mu/log_var  [B, pred_len, C]
+    """
+
+    def __init__(self, nf: int, pred_len: int, enc_in: int, head_dropout: float = 0.0):
+        super().__init__()
+        self.nf = int(nf)
+        self.pred_len = int(pred_len)
+        self.enc_in = int(enc_in)
+        self.flatten = nn.Flatten(start_dim=-2)
+        self.linear = nn.Linear(self.nf, self.pred_len * self.enc_in * 2)
+        self.dropout = nn.Dropout(head_dropout)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        z = self.flatten(x)
+        if z.dtype != self.linear.weight.dtype:
+            z = z.to(dtype=self.linear.weight.dtype)
+        z = self.linear(z)
+        z = self.dropout(z)
+        z = z.view(z.shape[0], self.pred_len, self.enc_in, 2)
+        mu = z[..., 0]
+        log_var = z[..., 1]
+        return mu, log_var
+
+
 # -------------------------- lag util (optional, used for prompt) --------------------------
 
 
@@ -420,6 +560,16 @@ class TimeLLMTSADConfig:
     n_heads: int = 4
     dropout: float = 0.1
 
+    # ---- v2: reprogramming (prototype routing) ----
+    # Sparse prototype routing is enabled when proto_topk > 0.
+    proto_topk: int = 0
+    proto_temp: float = 1.0
+    proto_dropout: float = 0.0
+    # Regularizers (all are optional; set to 0 to disable)
+    proto_entropy_weight: float = 0.0
+    proto_usage_weight: float = 0.0
+    proto_diversity_weight: float = 0.0
+
     # llm
     llm_model: str = "gpt2"
     llm_backend: str = "gpt2"  # gpt2 | bert | llama
@@ -442,12 +592,41 @@ class TimeLLMTSADConfig:
     llm_out_proj_dropout: float = 0.0
 
     # prompt
-    prompt_mode: str = "stats_short"  # none | dataset | stats | stats_short
+    prompt_mode: str = "stats_short"  # none | dataset | stats | stats_short | tsad_short | tsad | tsad_hybrid
     prompt_root: str = "expe/prompt_bank"
     dataset_name: str = "SWaT"
     prompt_domain: str = "anomaly_detection"
     top_k_lags: int = 5
     prompt_max_length: int = 512
+
+    # ---- TSAD-PaP++ (diagnostic prompt + conditional soft-prefix) ----
+    diag_top_m: int = 3
+    diag_prefix_len: int = 0
+    diag_prefix_dropout: float = 0.0
+    diag_prefix_share: bool = True
+
+    # Diagnostic field toggles
+    diag_enable_corr: bool = False
+    diag_corr_top_pairs: int = 2
+    diag_enable_ms: bool = True
+    diag_ms_short_window: int = 3
+    diag_ms_long_window: int = 7
+    diag_ms_spike_thr: float = 1.5
+
+    # Change-type heuristic thresholds
+    diag_jump_z: float = 3.0
+    diag_drift_z: float = 1.5
+    diag_stuck_ratio: float = 0.8
+
+    # Suspect-variable scoring weights
+    diag_w_dev: float = 1.0
+    diag_w_change: float = 1.0
+    diag_w_trend: float = 0.5
+    diag_w_stuck: float = 0.5
+
+    # Raw/multi-scale metadata (filled by wrapper)
+    raw_dim: int = 0
+    mas_channels: int = 4
 
     # RAG-PaP (optional)
     rag_mode: str = "none"  # none | knn | soft
@@ -461,6 +640,11 @@ class TimeLLMTSADConfig:
     # output
     head_dropout: float = 0.0
     pred_activation: str = "none"  # none | sigmoid | tanh
+
+    # ---- v2: output head type ----
+    head_type: str = "deterministic"  # deterministic | gaussian
+    sigma_min: float = 1e-3
+    sigma_max: float = 10.0
 
 
 # -------------------------- core model --------------------------
@@ -658,27 +842,56 @@ class TimeLLMForecast(nn.Module):
             d_keys=cfg.d_model // cfg.n_heads,
             d_llm=self.llm_hidden_size,
             attn_dropout=cfg.dropout,
+            proto_topk=int(getattr(cfg, "proto_topk", 0)),
+            proto_temp=float(getattr(cfg, "proto_temp", 1.0)),
+            proto_dropout=float(getattr(cfg, "proto_dropout", 0.0)),
+            proto_entropy_weight=float(getattr(cfg, "proto_entropy_weight", 0.0)),
+            proto_usage_weight=float(getattr(cfg, "proto_usage_weight", 0.0)),
+            proto_diversity_weight=float(getattr(cfg, "proto_diversity_weight", 0.0)),
         )
+
+        # cache aux loss for trainer (e.g., prototype regs)
+        self.last_aux_loss: Optional[torch.Tensor] = None
 
         patch_nums = int((cfg.seq_len - cfg.patch_len) / cfg.stride + 2)
         self.patch_nums = patch_nums
         head_nf = int(cfg.d_ff) * patch_nums
 
+        # ---- v2: deterministic vs gaussian output head ----
+        self.head_type = str(getattr(cfg, "head_type", "deterministic") or "deterministic").lower()
+        self.sigma_min = float(getattr(cfg, "sigma_min", 1e-3))
+        self.sigma_max = float(getattr(cfg, "sigma_max", 10.0))
+
         if self.patch_mode == "channel":
-            self.output_projection_channel = FlattenHead(
-                nf=head_nf,
-                target_window=cfg.pred_len,
-                head_dropout=cfg.head_dropout,
-            )
+            if self.head_type == "gaussian":
+                self.output_projection_channel = GaussianFlattenHead(
+                    nf=head_nf,
+                    target_window=cfg.pred_len,
+                    head_dropout=cfg.head_dropout,
+                )
+            else:
+                self.output_projection_channel = FlattenHead(
+                    nf=head_nf,
+                    target_window=cfg.pred_len,
+                    head_dropout=cfg.head_dropout,
+                )
             self.output_projection_multivar = None
         else:
             self.output_projection_channel = None
-            self.output_projection_multivar = MultivarFlattenHead(
-                nf=head_nf,
-                pred_len=cfg.pred_len,
-                enc_in=cfg.enc_in,
-                head_dropout=cfg.head_dropout,
-            )
+            if self.head_type == "gaussian":
+                self.output_projection_multivar = GaussianMultivarFlattenHead(
+                    nf=head_nf,
+                    pred_len=cfg.pred_len,
+                    enc_in=cfg.enc_in,
+                    head_dropout=cfg.head_dropout,
+                )
+            else:
+                self.output_projection_multivar = MultivarFlattenHead(
+                    nf=head_nf,
+                    pred_len=cfg.pred_len,
+                    enc_in=cfg.enc_in,
+                    head_dropout=cfg.head_dropout,
+                )
 
         act = (cfg.pred_activation or "none").lower()
         if act == "sigmoid":
@@ -768,6 +981,56 @@ class TimeLLMForecast(nn.Module):
                 self.rag_soft_ln = nn.LayerNorm(self.llm_hidden_size)
                 self.rag_soft_dropout = nn.Dropout(float(getattr(cfg, "rag_prefix_dropout", 0.0)))
 
+        # -------------------------- TSAD diagnostic soft-prefix (optional) --------------------------
+        # These prefixes are designed to inject *numeric* diagnostic summaries into the frozen LLM
+        # without relying on fragile number tokenization.
+        self.diag_prefix_len = max(0, int(getattr(cfg, "diag_prefix_len", 0)))
+        self.diag_prefix_share = bool(getattr(cfg, "diag_prefix_share", True))
+        self.diag_prefix_dropout_p = float(getattr(cfg, "diag_prefix_dropout", 0.0))
+
+        self.diag_top_m = max(1, int(getattr(cfg, "diag_top_m", 3)))
+        self.diag_enable_corr = bool(getattr(cfg, "diag_enable_corr", False))
+        self.diag_corr_top_pairs = max(0, int(getattr(cfg, "diag_corr_top_pairs", 2)))
+        self.diag_enable_ms = bool(getattr(cfg, "diag_enable_ms", True))
+        self.diag_ms_short_window = max(1, int(getattr(cfg, "diag_ms_short_window", 3)))
+        self.diag_ms_long_window = max(self.diag_ms_short_window, int(getattr(cfg, "diag_ms_long_window", 7)))
+        self.diag_ms_spike_thr = float(getattr(cfg, "diag_ms_spike_thr", 1.5))
+
+        self.diag_jump_z = float(getattr(cfg, "diag_jump_z", 3.0))
+        self.diag_drift_z = float(getattr(cfg, "diag_drift_z", 1.5))
+        self.diag_stuck_ratio_thr = float(getattr(cfg, "diag_stuck_ratio", 0.8))
+
+        self.diag_w_dev = float(getattr(cfg, "diag_w_dev", 1.0))
+        self.diag_w_change = float(getattr(cfg, "diag_w_change", 1.0))
+        self.diag_w_trend = float(getattr(cfg, "diag_w_trend", 0.5))
+        self.diag_w_stuck = float(getattr(cfg, "diag_w_stuck", 0.5))
+
+        # raw_dim is the number of original sensors (excluding optional MAS channels)
+        self.raw_dim = int(getattr(cfg, "raw_dim", 0))
+        if self.raw_dim <= 0:
+            self.raw_dim = int(cfg.enc_in)
+        self.mas_channels = int(getattr(cfg, "mas_channels", 4))
+
+        # Diagnostic feature vector dimension (kept deterministic from config).
+        # global(6) + ms(2) + corr(2+K) + per_var(8*M)
+        self.diag_vec_dim = int(6 + 2 + (2 + self.diag_corr_top_pairs) + (8 * self.diag_top_m))
+
+        self.diag_mlp: Optional[nn.Module] = None
+        self.diag_ln: Optional[nn.Module] = None
+        self.diag_dropout: Optional[nn.Module] = None
+        if self.diag_prefix_len > 0:
+            hid = max(128, min(512, self.diag_vec_dim * 2))
+            self.diag_mlp = nn.Sequential(
+                nn.Linear(self.diag_vec_dim, hid),
+                nn.GELU(),
+                nn.Linear(hid, self.diag_prefix_len * int(self.llm_hidden_size)),
+            )
+            self.diag_ln = nn.LayerNorm(int(self.llm_hidden_size))
+            self.diag_dropout = nn.Dropout(self.diag_prefix_dropout_p)
+
+        # debug (print once per model)
+        self._debug_printed = False
+
     # -------------------------- RAG helpers --------------------------
 
     def _rag_signature(self, x_norm: torch.Tensor) -> torch.Tensor:
@@ -816,9 +1079,206 @@ class TimeLLMForecast(nn.Module):
                 )
         return lines
 
+    # -------------------------- TSAD diagnostic helpers --------------------------
+
+    @staticmethod
+    def _one_hot(ids: torch.Tensor, num_classes: int) -> torch.Tensor:
+        """Simple one-hot on the last dim."""
+        if ids.numel() == 0:
+            return torch.zeros((*ids.shape, num_classes), device=ids.device, dtype=torch.float32)
+        oh = torch.zeros((*ids.shape, num_classes), device=ids.device, dtype=torch.float32)
+        return oh.scatter_(-1, ids.long().unsqueeze(-1), 1.0)
+
+    def _compute_tsad_diagnostics(self, x_norm: torch.Tensor) -> Dict[str, Any]:
+        """Compute per-window diagnostic signals used by TSAD-PaP++.
+
+        Returns a dict with:
+          - diag_vec:   Tensor [B, D]
+          - top_idx:   LongTensor [B, M] (indices in raw variable space)
+          - top_types: LongTensor [B, M] (0 jump / 1 drift / 2 stuck / 3 noise)
+          - top_stats: Tensor [B, M, 4]   (dev_z, change_z, trend_z, stuck_ratio)
+          - corr_pairs: List[List[Tuple[int,int,float]]] (optional)
+          - ms_summary: List[str] (optional)
+        """
+
+        B, T, C_all = x_norm.shape
+        raw_dim = min(int(getattr(self, 'raw_dim', C_all)), C_all)
+        x_raw = x_norm[:, :, :raw_dim]
+
+        eps = 1e-6
+        M = max(1, int(getattr(self, 'diag_top_m', 3)))
+        M = min(M, raw_dim)
+
+        # basic stats per variable
+        med = x_raw.median(dim=1).values  # [B,raw]
+        last = x_raw[:, -1, :]
+        first = x_raw[:, 0, :]
+        std = x_raw.std(dim=1, unbiased=False) + eps
+
+        dev_z = (last - med).abs() / std
+
+        diff = x_raw[:, 1:, :] - x_raw[:, :-1, :]
+        diff_std = diff.std(dim=1, unbiased=False) + eps
+        last_diff = diff[:, -1, :].abs()
+        change_z = last_diff / diff_std
+
+        slope = diff.mean(dim=1)
+        trend_z = slope.abs() / diff_std
+
+        # stuck ratio: fraction of very small changes
+        stuck_eps = 0.01 * std.unsqueeze(1) + eps
+        stuck_ratio = (diff.abs() < stuck_eps).float().mean(dim=1)
+
+        # combined suspect score
+        score = (
+            float(getattr(self, 'diag_w_dev', 1.0)) * dev_z
+            + float(getattr(self, 'diag_w_change', 1.0)) * change_z
+            + float(getattr(self, 'diag_w_trend', 0.5)) * trend_z
+            + float(getattr(self, 'diag_w_stuck', 0.5)) * stuck_ratio
+        )
+
+        top_vals, top_idx = torch.topk(score, k=M, dim=-1, largest=True, sorted=True)
+
+        # gather stats for top-M
+        def _gather(src: torch.Tensor) -> torch.Tensor:
+            return torch.gather(src, dim=-1, index=top_idx)
+
+        dev_top = _gather(dev_z)
+        chg_top = _gather(change_z)
+        trd_top = _gather(trend_z)
+        stk_top = _gather(stuck_ratio)
+        top_stats = torch.stack([dev_top, chg_top, trd_top, stk_top], dim=-1)  # [B,M,4]
+
+        # change type classification
+        jump_z = float(getattr(self, 'diag_jump_z', 3.0))
+        drift_z = float(getattr(self, 'diag_drift_z', 1.5))
+        stuck_thr = float(getattr(self, 'diag_stuck_ratio_thr', 0.8))
+
+        top_types = torch.full((B, M), 3, device=x_norm.device, dtype=torch.long)  # noise=3
+        is_jump = (chg_top >= jump_z) | (dev_top >= jump_z)
+        is_stuck = (stk_top >= stuck_thr) & (~is_jump)
+        is_drift = (trd_top >= drift_z) & (~is_jump) & (~is_stuck)
+        top_types = torch.where(is_jump, torch.zeros_like(top_types), top_types)
+        top_types = torch.where(is_drift, torch.ones_like(top_types), top_types)
+        top_types = torch.where(is_stuck, torch.full_like(top_types, 2), top_types)
+
+        # correlation break (optional; computed on top-M only)
+        corr_pairs: List[List[Tuple[int, int, float]]] = [[] for _ in range(B)]
+        corr_feat = torch.zeros((B, 2 + int(getattr(self, 'diag_corr_top_pairs', 2))), device=x_norm.device)
+        if bool(getattr(self, 'diag_enable_corr', False)) and M >= 2 and T >= 4:
+            K = max(0, int(getattr(self, 'diag_corr_top_pairs', 2)))
+            half = T // 2
+
+            for b in range(B):
+                idx_b = top_idx[b]  # [M]
+                z1 = x_raw[b, :half, :].index_select(dim=-1, index=idx_b)  # [L1,M]
+                z2 = x_raw[b, half:, :].index_select(dim=-1, index=idx_b)  # [L2,M]
+
+                def _corr(z: torch.Tensor) -> torch.Tensor:
+                    zc = z - z.mean(dim=0, keepdim=True)
+                    cov = (zc.t() @ zc) / max(1, (zc.shape[0] - 1))
+                    s = zc.std(dim=0, unbiased=False) + eps
+                    return cov / (s[:, None] * s[None, :] + eps)
+
+                c1 = _corr(z1)
+                c2 = _corr(z2)
+                cd = (c2 - c1).abs()
+
+                # upper triangle indices
+                iu, ju = torch.triu_indices(M, M, offset=1)
+                diffs = cd[iu, ju]
+                if diffs.numel() > 0:
+                    topk = min(max(1, K), diffs.numel())
+                    vals, pos = torch.topk(diffs, k=topk, largest=True, sorted=True)
+                    pairs = []
+                    for vv, pp in zip(vals.tolist(), pos.tolist()):
+                        i = int(iu[pp].item())
+                        j = int(ju[pp].item())
+                        pairs.append((int(idx_b[i].item()), int(idx_b[j].item()), float(vv)))
+                    corr_pairs[b] = pairs
+
+                    corr_feat[b, 0] = diffs.max()
+                    corr_feat[b, 1] = diffs.mean()
+                    for kk in range(K):
+                        if kk < len(vals):
+                            corr_feat[b, 2 + kk] = vals[kk]
+        else:
+            # keep zeros
+            pass
+
+        # multi-scale (optional)
+        ms_feat = torch.zeros((B, 2), device=x_norm.device)
+        ms_summary: List[str] = ["" for _ in range(B)]
+        if bool(getattr(self, 'diag_enable_ms', True)) and T >= 4:
+            w_s = max(1, int(getattr(self, 'diag_ms_short_window', 3)))
+            w_l = max(w_s, int(getattr(self, 'diag_ms_long_window', 7)))
+            w_s = min(w_s, T)
+            w_l = min(w_l, T)
+
+            # simple moving average via conv1d
+            def _ma(z: torch.Tensor, w: int) -> torch.Tensor:
+                # z: [B,T,M]
+                if w <= 1:
+                    return z
+                # [B,M,T]
+                zt = z.permute(0, 2, 1)
+                k = torch.ones((zt.shape[1], 1, w), device=zt.device, dtype=zt.dtype) / float(w)
+                out = F.conv1d(zt, k, padding=w - 1, groups=zt.shape[1])
+                out = out[:, :, :T]
+                return out.permute(0, 2, 1)
+
+            # only compute for top-M (cheaper)
+            z_top = torch.gather(x_raw, dim=-1, index=top_idx.unsqueeze(1).expand(B, T, M))  # [B,T,M]
+            ma_s = _ma(z_top, w_s)
+            ma_l = _ma(z_top, w_l)
+            resid = z_top - ma_s
+            drift = ma_s - ma_l
+            resid_std = resid.std(dim=1, unbiased=False)
+            drift_std = drift.std(dim=1, unbiased=False)
+            spike_ratio = (resid_std.mean(dim=1) / (drift_std.mean(dim=1) + eps)).clamp(min=0.0, max=50.0)
+            drift_energy = drift_std.mean(dim=1)
+            ms_feat[:, 0] = spike_ratio
+            ms_feat[:, 1] = drift_energy
+
+            thr = float(getattr(self, 'diag_ms_spike_thr', 1.5))
+            for b in range(B):
+                ms_summary[b] = "spike-like" if float(spike_ratio[b].item()) >= thr else "drift-like"
+
+        # global features
+        g_mean = x_raw.mean(dim=(1, 2))
+        g_std = x_raw.std(dim=(1, 2), unbiased=False)
+        g_min = x_raw.amin(dim=(1, 2))
+        g_max = x_raw.amax(dim=(1, 2))
+        g_abs_diff = diff.abs().mean(dim=(1, 2))
+        g_last_delta = last_diff.mean(dim=1)
+        global_feat = torch.stack([g_mean, g_std, g_min, g_max, g_abs_diff, g_last_delta], dim=-1)  # [B,6]
+
+        # per-var packed
+        type_oh = self._one_hot(top_types, 4)  # [B,M,4]
+        per_var = torch.cat([top_stats, type_oh], dim=-1)  # [B,M,8]
+        per_var_flat = per_var.reshape(B, M * 8)
+
+        diag_vec = torch.cat([global_feat, ms_feat, corr_feat, per_var_flat], dim=-1)  # [B,D]
+        # pad/truncate to diag_vec_dim (defensive)
+        D_target = int(getattr(self, 'diag_vec_dim', diag_vec.shape[-1]))
+        if diag_vec.shape[-1] < D_target:
+            diag_vec = F.pad(diag_vec, (0, D_target - diag_vec.shape[-1]))
+        elif diag_vec.shape[-1] > D_target:
+            diag_vec = diag_vec[:, :D_target]
+
+        return {
+            'diag_vec': diag_vec,
+            'top_idx': top_idx,
+            'top_types': top_types,
+            'top_stats': top_stats,
+            'corr_pairs': corr_pairs,
+            'ms_summary': ms_summary,
+            'top_scores': top_vals,
+        }
+
     # -------------------------- prompt helpers --------------------------
 
-    def _build_prompt_list_channel(self, x_norm: torch.Tensor) -> List[str]:
+    def _build_prompt_list_channel(self, x_norm: torch.Tensor, diag: Optional[Dict[str, Any]] = None) -> List[str]:
         """Build prompts for channel mode.
 
         Returns a list of length (B*C). Each (b,c) gets its own prompt.
@@ -828,6 +1288,112 @@ class TimeLLMForecast(nn.Module):
         if mode == "none":
             return ["" for _ in range(B * C)]
 
+        # TSAD-PaP++ prompt modes
+        if mode in {"tsad_short", "tsad", "tsad_hybrid"}:
+            if diag is None:
+                diag = self._compute_tsad_diagnostics(x_norm)
+
+            desc = (self.dataset_description or "").strip()
+            rag_lines = self._rag_reference_lines(x_norm) if self.rag_mode == "knn" else [""] * B
+
+            type_names = ["jump", "drift", "stuck", "noise"]
+            top_idx = diag["top_idx"].detach().cpu()
+            top_types = diag["top_types"].detach().cpu()
+            top_stats = diag["top_stats"].detach().cpu()
+            corr_pairs = diag.get("corr_pairs", [[] for _ in range(B)])
+            ms_summary = diag.get("ms_summary", ["" for _ in range(B)])
+            top_m = top_idx.shape[1]
+
+            # per-channel basic stats (optional)
+            min_values = x_norm.min(dim=1).values
+            max_values = x_norm.max(dim=1).values
+            med_values = x_norm.median(dim=1).values
+            trend = x_norm.diff(dim=1).sum(dim=1)
+            if mode in {"tsad", "tsad_hybrid"} and int(getattr(self.cfg, "top_k_lags", 0)) > 0:
+                lags: torch.Tensor = calcute_lags_fft(x_norm, top_k=int(getattr(self.cfg, "top_k_lags", 0)))
+            else:
+                lags = torch.zeros((B, 0), device=x_norm.device, dtype=torch.long)
+
+            prompts: List[str] = []
+            for b in range(B):
+                # suspect list string
+                suspects_short = []
+                suspects_long = []
+                for r in range(top_m):
+                    vid = int(top_idx[b, r].item())
+                    t_id = int(top_types[b, r].item())
+                    dev, chg, trd, stk = [float(x) for x in top_stats[b, r].tolist()]
+                    if mode == "tsad_short":
+                        suspects_short.append(f"v{vid}:{type_names[t_id]}")
+                    else:
+                        suspects_long.append(
+                            f"v{vid}:{type_names[t_id]}(dev_z={dev:.2f},chg_z={chg:.2f},trd_z={trd:.2f},stuck={stk:.2f})"
+                        )
+
+                # type histogram
+                hist = {name: 0 for name in type_names}
+                for r in range(top_m):
+                    hist[type_names[int(top_types[b, r].item())]] += 1
+
+                corr_line = ""
+                if bool(getattr(self, 'diag_enable_corr', False)) and corr_pairs and len(corr_pairs[b]) > 0:
+                    pair_str = "; ".join([f"(v{i},v{j}) Δcorr={d:.2f}" for (i, j, d) in corr_pairs[b]])
+                    corr_line = f"Corr-break (half-window): {pair_str}."
+
+                ms_line = ""
+                if bool(getattr(self, 'diag_enable_ms', True)) and ms_summary[b]:
+                    ms_line = f"Multi-scale signature: {ms_summary[b]} (spike_vs_drift)."
+
+                base_pieces: List[str] = []
+                if desc:
+                    base_pieces.append(desc)
+                if rag_lines[b]:
+                    base_pieces.append(rag_lines[b])
+
+                base_pieces.append(
+                    "Task: Forecast the next values under NORMAL behavior to support anomaly diagnosis. "
+                    "Use the diagnostic hints to focus on likely abnormal variables and patterns."
+                )
+
+                if mode == "tsad_short":
+                    base_pieces.append(
+                        "Window diagnostics: suspect variables(top-M)=" + ", ".join(suspects_short) + "."
+                    )
+                else:
+                    base_pieces.append(
+                        "Window diagnostics: suspect variables(top-M)=" + ", ".join(suspects_long) + "."
+                    )
+                base_pieces.append(
+                    "Change-type histogram among suspects: "
+                    + ", ".join([f"{name}={hist[name]}" for name in type_names])
+                    + "."
+                )
+                if corr_line:
+                    base_pieces.append(corr_line)
+                if ms_line:
+                    base_pieces.append(ms_line)
+
+                # For channel mode we add a per-channel line so the LLM knows which variable is being patched.
+                for c in range(C):
+                    pieces = list(base_pieces)
+                    # mark whether this channel is among suspects (raw variables only)
+                    if c < int(getattr(self, 'raw_dim', C)):
+                        in_sus = bool((top_idx[b] == c).any().item())
+                        pieces.append(f"Focus variable: v{c}. In suspects={in_sus}.")
+                    else:
+                        pieces.append(f"Focus variable: aux_channel_{c} (e.g., MAS/derived).")
+
+                    if mode in {"tsad", "tsad_hybrid"}:
+                        pieces.append(
+                            f"Focus stats: min={min_values[b, c].item():.3f}, max={max_values[b, c].item():.3f}, "
+                            f"median={med_values[b, c].item():.3f}, trend={trend[b, c].item():.3f}."
+                        )
+                        if mode == "tsad_hybrid" and lags.numel() > 0:
+                            pieces.append(f"Top lags={lags[b].tolist()}.")
+
+                    prompts.append("\n".join(pieces))
+            return prompts
+
         min_values = x_norm.min(dim=1).values
         max_values = x_norm.max(dim=1).values
         med_values = x_norm.median(dim=1).values
@@ -836,7 +1402,7 @@ class TimeLLMForecast(nn.Module):
         if mode in {"stats", "stats_short"} and int(getattr(self.cfg, "top_k_lags", 0)) > 0:
             lags: torch.Tensor = calcute_lags_fft(x_norm, top_k=int(getattr(self.cfg, "top_k_lags", 0)))
         else:
-            lags = torch.zeros((B, 0), device=x.norm.device, dtype=torch.long)
+            lags = torch.zeros((B, 0), device=x_norm.device, dtype=torch.long)
 
         desc = ""
         if mode in {"dataset", "stats", "stats_short"}:
@@ -871,7 +1437,7 @@ class TimeLLMForecast(nn.Module):
                 prompts.append("\n".join(pieces))
         return prompts
 
-    def _build_prompt_list_series(self, x_norm: torch.Tensor) -> List[str]:
+    def _build_prompt_list_series(self, x_norm: torch.Tensor, diag: Optional[Dict[str, Any]] = None) -> List[str]:
         """Build prompts for multivariate tokenization.
 
         Returns a list of length B (one prompt per sample).
@@ -880,6 +1446,98 @@ class TimeLLMForecast(nn.Module):
         B, _T, _C = x_norm.shape
         if mode == "none":
             return ["" for _ in range(B)]
+
+        if mode in {"tsad_short", "tsad", "tsad_hybrid"}:
+            if diag is None:
+                diag = self._compute_tsad_diagnostics(x_norm)
+
+            desc = (self.dataset_description or "").strip()
+            rag_lines = self._rag_reference_lines(x_norm) if self.rag_mode == "knn" else [""] * B
+
+            type_names = ["jump", "drift", "stuck", "noise"]
+            top_idx = diag["top_idx"].detach().cpu()
+            top_types = diag["top_types"].detach().cpu()
+            top_stats = diag["top_stats"].detach().cpu()
+            corr_pairs = diag.get("corr_pairs", [[] for _ in range(B)])
+            ms_summary = diag.get("ms_summary", ["" for _ in range(B)])
+            top_m = top_idx.shape[1]
+
+            # coarse global stats for hybrid
+            min_c = x_norm.min(dim=1).values
+            max_c = x_norm.max(dim=1).values
+            med_c = x_norm.median(dim=1).values
+            trend_c = x_norm.diff(dim=1).sum(dim=1)
+            min_v = min_c.mean(dim=1)
+            max_v = max_c.mean(dim=1)
+            med_v = med_c.mean(dim=1)
+            trend_v = trend_c.mean(dim=1)
+            if mode == "tsad_hybrid" and int(getattr(self.cfg, "top_k_lags", 0)) > 0:
+                x_mean = x_norm.mean(dim=2, keepdim=True)
+                lags: torch.Tensor = calcute_lags_fft(x_mean, top_k=int(getattr(self.cfg, "top_k_lags", 0)))
+            else:
+                lags = torch.zeros((B, 0), device=x_norm.device, dtype=torch.long)
+
+            prompts: List[str] = []
+            for b in range(B):
+                suspects_short = []
+                suspects_long = []
+                for r in range(top_m):
+                    vid = int(top_idx[b, r].item())
+                    t_id = int(top_types[b, r].item())
+                    dev, chg, trd, stk = [float(x) for x in top_stats[b, r].tolist()]
+                    if mode == "tsad_short":
+                        suspects_short.append(f"v{vid}:{type_names[t_id]}")
+                    else:
+                        suspects_long.append(
+                            f"v{vid}:{type_names[t_id]}(dev_z={dev:.2f},chg_z={chg:.2f},trd_z={trd:.2f},stuck={stk:.2f})"
+                        )
+
+                hist = {name: 0 for name in type_names}
+                for r in range(top_m):
+                    hist[type_names[int(top_types[b, r].item())]] += 1
+
+                corr_line = ""
+                if bool(getattr(self, 'diag_enable_corr', False)) and corr_pairs and len(corr_pairs[b]) > 0:
+                    pair_str = "; ".join([f"(v{i},v{j}) Δcorr={d:.2f}" for (i, j, d) in corr_pairs[b]])
+                    corr_line = f"Corr-break (half-window): {pair_str}."
+
+                ms_line = ""
+                if bool(getattr(self, 'diag_enable_ms', True)) and ms_summary[b]:
+                    ms_line = f"Multi-scale signature: {ms_summary[b]} (spike_vs_drift)."
+
+                pieces: List[str] = []
+                if desc:
+                    pieces.append(desc)
+                if rag_lines[b]:
+                    pieces.append(rag_lines[b])
+                pieces.append(
+                    "Task: Forecast the next values under NORMAL behavior to support anomaly diagnosis. "
+                    "Use diagnostic hints to focus on likely abnormal variables and patterns."
+                )
+                if mode == "tsad_short":
+                    pieces.append("Window diagnostics: suspect variables(top-M)=" + ", ".join(suspects_short) + ".")
+                else:
+                    pieces.append("Window diagnostics: suspect variables(top-M)=" + ", ".join(suspects_long) + ".")
+                pieces.append(
+                    "Change-type histogram among suspects: "
+                    + ", ".join([f"{name}={hist[name]}" for name in type_names])
+                    + "."
+                )
+                if corr_line:
+                    pieces.append(corr_line)
+                if ms_line:
+                    pieces.append(ms_line)
+
+                if mode == "tsad_hybrid":
+                    pieces.append(
+                        f"Input stats(avg over channels): min={min_v[b].item():.3f}, max={max_v[b].item():.3f}, "
+                        f"median={med_v[b].item():.3f}, trend={trend_v[b].item():.3f}."
+                    )
+                    if lags.numel() > 0:
+                        pieces.append(f"Top lags={lags[b].tolist()}.")
+
+                prompts.append("\n".join(pieces))
+            return prompts
 
         min_c = x_norm.min(dim=1).values
         max_c = x_norm.max(dim=1).values
@@ -895,7 +1553,7 @@ class TimeLLMForecast(nn.Module):
             x_mean = x_norm.mean(dim=2, keepdim=True)
             lags: torch.Tensor = calcute_lags_fft(x_mean, top_k=int(getattr(self.cfg, "top_k_lags", 0)))
         else:
-            lags = torch.zeros((B, 0), device=x.norm.device, dtype=torch.long)
+            lags = torch.zeros((B, 0), device=x_norm.device, dtype=torch.long)
 
         desc = ""
         if mode in {"dataset", "stats", "stats_short"}:
@@ -929,8 +1587,13 @@ class TimeLLMForecast(nn.Module):
         return prompts
 
     def _prompt_max_len(self) -> int:
-        """Max prompt token length after reserving space for patch tokens and optional soft-RAG prefix."""
-        reserved = int(self.patch_nums) + int(getattr(self, "rag_prefix_len", 0)) + 4
+        """Max prompt token length after reserving space for patch tokens and optional prefixes."""
+        reserved = (
+            int(self.patch_nums)
+            + int(getattr(self, "rag_prefix_len", 0))
+            + int(getattr(self, "diag_prefix_len", 0))
+            + 4
+        )
         max_for_prompt = max(8, int(self.llm_max_positions) - reserved)
         return int(min(int(getattr(self.cfg, "prompt_max_length", 512)), max_for_prompt))
 
@@ -978,10 +1641,15 @@ class TimeLLMForecast(nn.Module):
 
         x_norm = self.normalize_layer(x_enc, "norm")
 
+        # Compute TSAD diagnostics once (reused by prompt + conditional soft-prefix).
+        mode = (getattr(self.cfg, "prompt_mode", "none") or "none").lower()
+        need_diag = (mode in {"tsad_short", "tsad", "tsad_hybrid"}) or (int(getattr(self, "diag_prefix_len", 0)) > 0)
+        diag: Optional[Dict[str, Any]] = self._compute_tsad_diagnostics(x_norm) if need_diag else None
+
         if self.patch_mode == "channel":
-            prompts = self._build_prompt_list_channel(x_norm)
+            prompts = self._build_prompt_list_channel(x_norm, diag=diag)
         else:
-            prompts = self._build_prompt_list_series(x_norm)
+            prompts = self._build_prompt_list_series(x_norm, diag=diag)
 
         max_prompt_len = self._prompt_max_len()
         tokenized = self.tokenizer(
@@ -996,6 +1664,22 @@ class TimeLLMForecast(nn.Module):
             tokenized["attention_mask"] = torch.ones_like(tokenized["input_ids"], dtype=torch.long)
         prompt_attn_mask = tokenized["attention_mask"].to(dtype=torch.long)
         prompt_embeddings = self.llm_model.get_input_embeddings()(tokenized["input_ids"])
+
+        if _debug_enabled() and not getattr(self, "_debug_printed", False):
+            try:
+                print(
+                    f"[LLM-TSAD][debug] prompt_mode={mode} patch_mode={self.patch_mode} "
+                    f"prompt_max_len={max_prompt_len} tokenized_len={tokenized['input_ids'].shape[1]} "
+                    f"diag_prefix_len={int(getattr(self, 'diag_prefix_len', 0))} "
+                    f"rag_prefix_len={int(getattr(self, 'rag_prefix_len', 0))} patch_nums={int(self.patch_nums)} "
+                    f"llm_max_positions={int(self.llm_max_positions)} "
+                    f"proto_topk={int(getattr(self.reprogramming_layer, 'proto_topk', 0))} "
+                    f"proto_temp={float(getattr(self.reprogramming_layer, 'proto_temp', 1.0)):.3f} "
+                    f"head_type={getattr(self, 'head_type', 'deterministic')}"
+                )
+            except Exception:
+                pass
+            self._debug_printed = True
 
         # patch embedding
         if self.patch_mode == "channel":
@@ -1021,6 +1705,9 @@ class TimeLLMForecast(nn.Module):
             source_embeddings = source_embeddings.to(dtype=map_dtype)
         enc_out = self.reprogramming_layer(enc_out, source_embeddings)
 
+        # expose auxiliary losses (e.g., prototype routing regs) to the trainer
+        self.last_aux_loss = getattr(self.reprogramming_layer, "last_aux_loss", None)
+
         # align embeds dtype for frozen LLM
         llm_dtype = self.llm_model.get_input_embeddings().weight.dtype
         if prompt_embeddings.dtype != llm_dtype:
@@ -1028,17 +1715,61 @@ class TimeLLMForecast(nn.Module):
         if enc_out.dtype != llm_dtype:
             enc_out = enc_out.to(dtype=llm_dtype)
 
-        prefix_embeddings = self._rag_soft_prefix_embeddings(x_norm)
-        if prefix_embeddings is not None and self.patch_mode == "channel":
-            prefix_embeddings = prefix_embeddings.repeat_interleave(C, dim=0)
+        # -------------------------- conditional prefixes --------------------------
+        diag_prefix_embeddings: Optional[torch.Tensor] = None
+        if int(getattr(self, "diag_prefix_len", 0)) > 0 and self.diag_mlp is not None and diag is not None:
+            diag_vec = diag["diag_vec"].to(device=x_norm.device)
+            if diag_vec.dtype != torch.float32:
+                diag_vec = diag_vec.float()
+
+            if self.patch_mode == "channel" and not bool(getattr(self, "diag_prefix_share", True)):
+                # (ablation) do NOT share MLP computation across channels
+                diag_vec_in = diag_vec.repeat_interleave(C, dim=0)
+                prefix = self.diag_mlp(diag_vec_in)
+                prefix = prefix.view(diag_vec_in.shape[0], int(self.diag_prefix_len), int(self.llm_hidden_size))
+            else:
+                prefix = self.diag_mlp(diag_vec)
+                prefix = prefix.view(diag_vec.shape[0], int(self.diag_prefix_len), int(self.llm_hidden_size))
+                if self.patch_mode == "channel":
+                    prefix = prefix.repeat_interleave(C, dim=0)
+
+            if self.diag_ln is not None:
+                prefix = self.diag_ln(prefix)
+            if self.diag_dropout is not None:
+                prefix = self.diag_dropout(prefix)
+            if prefix.dtype != llm_dtype:
+                prefix = prefix.to(dtype=llm_dtype)
+            diag_prefix_embeddings = prefix
+
+        rag_prefix_embeddings = self._rag_soft_prefix_embeddings(x_norm)
+        if rag_prefix_embeddings is not None and self.patch_mode == "channel":
+            rag_prefix_embeddings = rag_prefix_embeddings.repeat_interleave(C, dim=0)
 
         llm_parts = [prompt_embeddings]
         mask_parts = [prompt_attn_mask]
-        if prefix_embeddings is not None:
-            if prefix_embeddings.dtype != llm_dtype:
-                prefix_embeddings = prefix_embeddings.to(dtype=llm_dtype)
-            llm_parts.append(prefix_embeddings)
-            mask_parts.append(torch.ones((prefix_embeddings.shape[0], prefix_embeddings.shape[1]), device=x_norm.device, dtype=torch.long))
+
+        # order: text prompt -> diag soft-prefix -> rag soft-prefix -> patch tokens
+        if diag_prefix_embeddings is not None:
+            llm_parts.append(diag_prefix_embeddings)
+            mask_parts.append(
+                torch.ones(
+                    (diag_prefix_embeddings.shape[0], diag_prefix_embeddings.shape[1]),
+                    device=x_norm.device,
+                    dtype=torch.long,
+                )
+            )
+
+        if rag_prefix_embeddings is not None:
+            if rag_prefix_embeddings.dtype != llm_dtype:
+                rag_prefix_embeddings = rag_prefix_embeddings.to(dtype=llm_dtype)
+            llm_parts.append(rag_prefix_embeddings)
+            mask_parts.append(
+                torch.ones(
+                    (rag_prefix_embeddings.shape[0], rag_prefix_embeddings.shape[1]),
+                    device=x_norm.device,
+                    dtype=torch.long,
+                )
+            )
         llm_parts.append(enc_out)
         mask_parts.append(torch.ones((enc_out.shape[0], enc_out.shape[1]), device=x_norm.device, dtype=torch.long))
 
@@ -1060,20 +1791,47 @@ class TimeLLMForecast(nn.Module):
             d_ff = int(self.cfg.d_ff)
             llm_out = llm_out[:, :, :d_ff]
 
+        # -------------------------- output head --------------------------
         if self.patch_mode == "channel":
             llm_out = torch.reshape(llm_out, (-1, C, llm_out.shape[-2], llm_out.shape[-1]))
             llm_out = llm_out.permute(0, 1, 3, 2).contiguous()
             ts_out = llm_out[:, :, :, -self.patch_nums :]
-            y = self.output_projection_channel(ts_out)
-            y = y.permute(0, 2, 1).contiguous()
+
+            head_out = self.output_projection_channel(ts_out)
+            if self.head_type == "gaussian":
+                mu, log_var = head_out  # [B,C,pred_len]
+                mu = mu.permute(0, 2, 1).contiguous()  # [B,pred_len,C]
+                log_var = log_var.permute(0, 2, 1).contiguous()
+            else:
+                mu = head_out.permute(0, 2, 1).contiguous()  # [B,pred_len,C]
+                log_var = None
         else:
             ts_hidden = llm_out.permute(0, 2, 1).contiguous()  # [B, d_ff, L]
             ts_out = ts_hidden[:, :, -self.patch_nums :]
-            y = self.output_projection_multivar(ts_out)
+            head_out = self.output_projection_multivar(ts_out)
+            if self.head_type == "gaussian":
+                mu, log_var = head_out  # [B,pred_len,C]
+            else:
+                mu = head_out
+                log_var = None
 
-        y = self.normalize_layer(y, "denorm")
-
+        # denormalize mean
+        mu = self.normalize_layer(mu, "denorm")
         if self.pred_act is not None:
-            y = self.pred_act(y)
+            mu = self.pred_act(mu)
 
-        return y
+        # denormalize / clamp variance if gaussian
+        if log_var is not None:
+            # scale variance from normalized space -> real space using stored stdev
+            stdev = getattr(self.normalize_layer, "_stdev", None)
+            if stdev is None:
+                raise RuntimeError("Gaussian head requested but Normalize._stdev is None (call norm before denorm)")
+            eps = 1e-8
+            log_var = log_var + 2.0 * torch.log(stdev + eps)
+            # clamp to avoid numerical issues / trivial collapse
+            min_log = math.log(max(self.sigma_min, 1e-8) ** 2)
+            max_log = math.log(max(self.sigma_max, max(self.sigma_min, 1e-8)) ** 2)
+            log_var = torch.clamp(log_var, min=min_log, max=max_log)
+            return mu, log_var
+
+        return mu

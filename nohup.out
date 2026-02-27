@@ -1,0 +1,185 @@
+usage: run.py [-h] [--data DATA] [--gpu_id GPU_ID] [--train_file TRAIN_FILE]
+              [--test_file TEST_FILE] [--group GROUP] [--debug DEBUG]
+              [--real_value REAL_VALUE] [--log_dir LOG_DIR]
+              [--log_dir_transfer LOG_DIR_TRANSFER] [--model MODEL]
+              [--pred_model PRED_MODEL] [--recon_model RECON_MODEL]
+              [--nnodes NNODES] [--top_k TOP_K] [--em_dim EM_DIM]
+              [--alpha ALPHA] [--hidden_dim HIDDEN_DIM]
+              [--att_option ATT_OPTION] [--window_size WINDOW_SIZE]
+              [--n_pred N_PRED] [--temp_kernel TEMP_KERNEL]
+              [--in_channels IN_CHANNELS] [--out_channels OUT_CHANNELS]
+              [--layer_num LAYER_NUM] [--act_func ACT_FUNC]
+              [--pred_lr_init PRED_LR_INIT] [--embed_size EMBED_SIZE]
+              [--num_heads NUM_HEADS] [--num_layers NUM_LAYERS]
+              [--ffwd_size FFWD_SIZE] [--is_conv IS_CONV]
+              [--return_weight RETURN_WEIGHT] [--latent_size LATENT_SIZE]
+              [--ae_lr_init AE_LR_INIT] [--seed SEED] [--val_ratio VAL_RATIO]
+              [--dropout DROPOUT] [--batch_size BATCH_SIZE] [--epochs EPOCHS]
+              [--is_down_sample IS_DOWN_SAMPLE] [--down_len DOWN_LEN]
+              [--adv_freeze_other ADV_FREEZE_OTHER] [--use_adv USE_ADV]
+              [--loss_weight_pred LOSS_WEIGHT_PRED]
+              [--loss_weight_ae LOSS_WEIGHT_AE]
+              [--adv_train_strategy {legacy4,4step,2step}]
+              [--adv_scope {full,pred,history}]
+              [--adv_mode {legacy,hinge,band,softplus,softplus0,exp,began}]
+              [--adv_margin ADV_MARGIN] [--adv_margin_high ADV_MARGIN_HIGH]
+              [--adv_margin_mode {abs,rel}] [--adv_tau ADV_TAU]
+              [--adv_pred_objective {adv,gap_relu,gap_hinge}]
+              [--adv_margin_floor ADV_MARGIN_FLOOR] [--adv_tau_mode {abs,rel}]
+              [--adv_tau_floor ADV_TAU_FLOOR]
+              [--adv_energy_transform {none,log1p,sqrt}]
+              [--adv_auto_balance ADV_AUTO_BALANCE]
+              [--adv_began_gamma ADV_BEGAN_GAMMA]
+              [--adv_began_lambda_k ADV_BEGAN_LAMBDA_K]
+              [--adv_began_k_init ADV_BEGAN_K_INIT]
+              [--adv_lambda_pred ADV_LAMBDA_PRED]
+              [--adv_lambda_ae ADV_LAMBDA_AE]
+              [--adv_warmup_epochs ADV_WARMUP_EPOCHS]
+              [--adv_ramp_epochs ADV_RAMP_EPOCHS]
+              [--pred_weight_decay PRED_WEIGHT_DECAY]
+              [--ae_weight_decay AE_WEIGHT_DECAY] [--early_stop EARLY_STOP]
+              [--early_stop_patience EARLY_STOP_PATIENCE]
+              [--grad_clip GRAD_CLIP] [--max_grad_norm MAX_GRAD_NORM]
+              [--lr_decay LR_DECAY] [--lr_decay_rate LR_DECAY_RATE]
+              [--lr_decay_step LR_DECAY_STEP]
+              [--largest_loss_diff LARGEST_LOSS_DIFF] [--is_mas IS_MAS]
+              [--mamba_use_mas MAMBA_USE_MAS] [--mamba_d_model MAMBA_D_MODEL]
+              [--mamba_e_layers MAMBA_E_LAYERS]
+              [--mamba_d_state MAMBA_D_STATE] [--mamba_d_conv MAMBA_D_CONV]
+              [--mamba_expand MAMBA_EXPAND] [--mamba_dropout MAMBA_DROPOUT]
+              [--mamba_use_norm MAMBA_USE_NORM]
+              [--mamba_use_last_residual MAMBA_USE_LAST_RESIDUAL]
+              [--recon_d_model RECON_D_MODEL]
+              [--recon_num_layers RECON_NUM_LAYERS]
+              [--recon_d_state RECON_D_STATE] [--recon_d_conv RECON_D_CONV]
+              [--recon_expand RECON_EXPAND] [--recon_dropout RECON_DROPOUT]
+              [--recon_output_activation RECON_OUTPUT_ACTIVATION]
+              [--llm_use_mas LLM_USE_MAS] [--llm_backend LLM_BACKEND]
+              [--llm_model LLM_MODEL] [--hf_cache_dir HF_CACHE_DIR]
+              [--hf_local_files_only HF_LOCAL_FILES_ONLY]
+              [--llm_pretrained LLM_PRETRAINED] [--llm_layers LLM_LAYERS]
+              [--llm_dtype {auto,float16,bfloat16,float32}]
+              [--llm_grad_ckpt LLM_GRAD_CKPT]
+              [--llm_load_in_4bit LLM_LOAD_IN_4BIT]
+              [--llm_load_in_8bit LLM_LOAD_IN_8BIT]
+              [--llm_use_cache LLM_USE_CACHE] [--llm_patch_len LLM_PATCH_LEN]
+              [--llm_stride LLM_STRIDE] [--llm_d_model LLM_D_MODEL]
+              [--llm_d_ff LLM_D_FF] [--llm_n_heads LLM_N_HEADS]
+              [--llm_dropout LLM_DROPOUT]
+              [--llm_head_dropout LLM_HEAD_DROPOUT]
+              [--llm_pred_activation {none,sigmoid,tanh}]
+              [--llm_prompt_mode {none,dataset,stats,stats_short}]
+              [--llm_prompt_root LLM_PROMPT_ROOT]
+              [--llm_prompt_domain LLM_PROMPT_DOMAIN]
+              [--llm_top_k_lags LLM_TOP_K_LAGS]
+              [--llm_feature_mixer {none,mlp}]
+              [--llm_mixer_rank LLM_MIXER_RANK]
+run.py: error: argument --down_len: expected one argument
+Traceback (most recent call last):
+  File "/root/code/LLM-TSAD/branch/run.py", line 30, in <module>
+    import torch
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/__init__.py", line 2785, in <module>
+    from torch import _meta_registrations
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/_meta_registrations.py", line 12, in <module>
+    from torch._decomp import (
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/_decomp/__init__.py", line 277, in <module>
+    import torch._decomp.decompositions
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/_decomp/decompositions.py", line 5361, in <module>
+    register_inplace(aten.__iand__, aten.__and__)
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/_decomp/decompositions.py", line 5186, in register_inplace
+    @register_decomposition(aten_op)
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/_decomp/__init__.py", line 218, in decomposition_decorator
+    pytree.tree_map_(register, aten_op)
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/utils/_pytree.py", line 1569, in tree_map_
+    deque(map(func, *flat_args), maxlen=0)  # consume and exhaust the iterable
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/_decomp/__init__.py", line 215, in register
+    _add_op_to_registry(registry, op, fn)
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/_decomp/__init__.py", line 81, in _add_op_to_registry
+    overloads.append(getattr(op, ol))
+                     ^^^^^^^^^^^^^^^
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/_ops.py", line 1180, in __getattr__
+    if not _has_script_object_arg(schema)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/_ops.py", line 1091, in _has_script_object_arg
+    return any(isinstance(arg.type, torch.ClassType) for arg in schema.arguments)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+KeyboardInterrupt
+Traceback (most recent call last):
+  File "/root/code/LLM-TSAD/branch/run.py", line 30, in <module>
+    import torch
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/__init__.py", line 2785, in <module>
+    from torch import _meta_registrations
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/_meta_registrations.py", line 8456, in <module>
+    activate_meta()
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/_meta_registrations.py", line 8453, in activate_meta
+    _meta_lib_dont_use_me_use_register_meta.impl(op_overload, fn)
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/library.py", line 346, in impl
+    if torch._C._dispatch_has_kernel_for_dispatch_key(
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+KeyboardInterrupt
+Traceback (most recent call last):
+  File "/root/code/LLM-TSAD/branch/run.py", line 34, in <module>
+    from lib.utils import plot_history_pred
+  File "/root/code/LLM-TSAD/lib/utils.py", line 3, in <module>
+    import matplotlib.pyplot as plt
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/matplotlib/pyplot.py", line 69, in <module>
+    from matplotlib.figure import Figure, FigureBase, figaspect
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/matplotlib/figure.py", line 40, in <module>
+    from matplotlib import _blocking_input, backend_bases, _docstring, projections
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/matplotlib/projections/__init__.py", line 56, in <module>
+    from .geo import AitoffAxes, HammerAxes, LambertAxes, MollweideAxes
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/matplotlib/projections/geo.py", line 416, in <module>
+    class LambertAxes(GeoAxes):
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/matplotlib/axes/_base.py", line 795, in __init_subclass__
+    super().__init_subclass__(**kwargs)
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/matplotlib/artist.py", line 149, in __init_subclass__
+    cls._update_set_signature_and_docstring()
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/matplotlib/artist.py", line 168, in _update_set_signature_and_docstring
+    [Parameter("self", Parameter.POSITIONAL_OR_KEYWORD),
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/conda/envs/TLLM/lib/python3.11/inspect.py", line 2671, in __init__
+    self._kind = _ParameterKind(kind)
+                 ^^^^^^^^^^^^^^^^^^^^
+  File "/opt/conda/envs/TLLM/lib/python3.11/enum.py", line 688, in __call__
+    def __call__(cls, value, names=None, *, module=None, qualname=None, type=None, start=1, boundary=None):
+
+KeyboardInterrupt
+Traceback (most recent call last):
+  File "/root/code/LLM-TSAD/branch/run.py", line 30, in <module>
+    import torch
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/__init__.py", line 2319, in <module>
+    from torch import quantization as quantization  # usort: skip
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/quantization/__init__.py", line 2, in <module>
+    from .fake_quantize import *  # noqa: F403
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/quantization/fake_quantize.py", line 10, in <module>
+    from torch.ao.quantization.fake_quantize import (
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/ao/quantization/__init__.py", line 14, in <module>
+    from .pt2e._numeric_debugger import (  # noqa: F401
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/ao/quantization/pt2e/_numeric_debugger.py", line 8, in <module>
+    from torch.ao.quantization.pt2e.graph_utils import bfs_trace_with_node_process
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/ao/quantization/pt2e/graph_utils.py", line 9, in <module>
+    from torch.export import ExportedProgram
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/export/__init__.py", line 43, in <module>
+    from .dynamic_shapes import AdditionalInputs, Constraint, Dim, dims, ShapesCollection
+  File "/opt/conda/envs/TLLM/lib/python3.11/site-packages/torch/export/dynamic_shapes.py", line 463, in <module>
+    @dataclasses.dataclass
+     ^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/conda/envs/TLLM/lib/python3.11/dataclasses.py", line 1232, in dataclass
+    return wrap(cls)
+           ^^^^^^^^^
+  File "/opt/conda/envs/TLLM/lib/python3.11/dataclasses.py", line 1222, in wrap
+    return _process_class(cls, init, repr, eq, order, unsafe_hash,
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/conda/envs/TLLM/lib/python3.11/dataclasses.py", line 1027, in _process_class
+    _init_fn(all_init_fields,
+  File "/opt/conda/envs/TLLM/lib/python3.11/dataclasses.py", line 580, in _init_fn
+    return _create_fn('__init__',
+           ^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/conda/envs/TLLM/lib/python3.11/dataclasses.py", line 433, in _create_fn
+    exec(txt, globals, ns)
+  File "<string>", line 0, in <module>
+KeyboardInterrupt

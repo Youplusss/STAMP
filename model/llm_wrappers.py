@@ -125,7 +125,17 @@ class STAMPTimeLLMPredictor(nn.Module):
         if self.use_mixer:
             x_in = x_in + self.feature_mixer(x_in)
 
-        y_hat = self.llm_core(x_in)  # [B, n_pred, total_dim]
+        y_hat = self.llm_core(x_in)  # [B, n_pred, total_dim] OR (mu, log_var)
+
+        # expose aux loss (e.g., prototype regs) to trainer
+        self.aux_loss = getattr(self.llm_core, "last_aux_loss", None)
+
+        if isinstance(y_hat, (tuple, list)):
+            mu, log_var = y_hat
+            mu = mu[:, :, : self.raw_dim].reshape(B, self.n_pred, self.nnodes, self.out_channels)
+            log_var = log_var[:, :, : self.raw_dim].reshape(B, self.n_pred, self.nnodes, self.out_channels)
+            return mu, log_var
+
         y_hat = y_hat[:, :, : self.raw_dim]
         y_hat = y_hat.reshape(B, self.n_pred, self.nnodes, self.out_channels)
         return y_hat
@@ -147,6 +157,14 @@ def build_stamp_llm_predictor(args) -> STAMPTimeLLMPredictor:
         d_ff=int(getattr(args, "llm_d_ff", 32)),
         n_heads=int(getattr(args, "llm_n_heads", 4)),
         dropout=float(getattr(args, "llm_dropout", 0.1)),
+
+        # ---- v2: reprogramming / prototype routing ----
+        proto_topk=int(getattr(args, "llm_proto_topk", 0)),
+        proto_temp=float(getattr(args, "llm_proto_temp", 1.0)),
+        proto_dropout=float(getattr(args, "llm_proto_dropout", 0.0)),
+        proto_entropy_weight=float(getattr(args, "llm_proto_entropy_weight", 0.0)),
+        proto_usage_weight=float(getattr(args, "llm_proto_usage_weight", 0.0)),
+        proto_diversity_weight=float(getattr(args, "llm_proto_diversity_weight", 0.0)),
         llm_model=str(getattr(args, "llm_model", "gpt2")),
         llm_backend=str(getattr(args, "llm_backend", "gpt2")),
         llm_layers=int(getattr(args, "llm_layers", 6)),
@@ -166,6 +184,28 @@ def build_stamp_llm_predictor(args) -> STAMPTimeLLMPredictor:
         prompt_domain=str(getattr(args, "llm_prompt_domain", "anomaly_detection")),
         top_k_lags=int(getattr(args, "llm_top_k_lags", 5)),
         prompt_max_length=int(getattr(args, "llm_prompt_max_length", 512)),
+
+        # ---- TSAD-PaP++ (diagnostic prompt + conditional soft-prefix) ----
+        diag_top_m=int(getattr(args, "llm_diag_top_m", 3)),
+        diag_prefix_len=int(getattr(args, "llm_diag_prefix_len", 0)),
+        diag_prefix_dropout=float(getattr(args, "llm_diag_prefix_dropout", 0.0)),
+        diag_prefix_share=bool(getattr(args, "llm_diag_prefix_share", True)),
+        diag_enable_corr=bool(getattr(args, "llm_diag_enable_corr", False)),
+        diag_corr_top_pairs=int(getattr(args, "llm_diag_corr_top_pairs", 2)),
+        diag_enable_ms=bool(getattr(args, "llm_diag_enable_ms", True)),
+        diag_ms_short_window=int(getattr(args, "llm_diag_ms_short_window", 3)),
+        diag_ms_long_window=int(getattr(args, "llm_diag_ms_long_window", 7)),
+        diag_ms_spike_thr=float(getattr(args, "llm_diag_ms_spike_thr", 1.5)),
+        diag_jump_z=float(getattr(args, "llm_diag_jump_z", 3.0)),
+        diag_drift_z=float(getattr(args, "llm_diag_drift_z", 1.5)),
+        diag_stuck_ratio=float(getattr(args, "llm_diag_stuck_ratio", 0.8)),
+        diag_w_dev=float(getattr(args, "llm_diag_w_dev", 1.0)),
+        diag_w_change=float(getattr(args, "llm_diag_w_change", 1.0)),
+        diag_w_trend=float(getattr(args, "llm_diag_w_trend", 0.5)),
+        diag_w_stuck=float(getattr(args, "llm_diag_w_stuck", 0.5)),
+        # raw/multi-scale metadata
+        raw_dim=int(args.nnodes * args.out_channels),
+        mas_channels=4,
         # RAG
         rag_mode=str(getattr(args, "llm_rag_mode", "none")),
         rag_memory_path=str(getattr(args, "llm_rag_memory", "")),
@@ -179,6 +219,11 @@ def build_stamp_llm_predictor(args) -> STAMPTimeLLMPredictor:
         pred_activation=str(getattr(args, "llm_pred_activation", "none")),
         use_llm_output_proj=bool(getattr(args, "llm_use_output_proj", True)),
         llm_out_proj_dropout=float(getattr(args, "llm_out_proj_dropout", 0.0)),
+
+        # ---- v2: uncertainty head ----
+        head_type=str(getattr(args, "llm_head_type", "deterministic")),
+        sigma_min=float(getattr(args, "llm_sigma_min", 1e-3)),
+        sigma_max=float(getattr(args, "llm_sigma_max", 10.0)),
     )
 
     return STAMPTimeLLMPredictor(
