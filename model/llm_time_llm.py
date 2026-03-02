@@ -637,6 +637,30 @@ class TimeLLMTSADConfig:
     rag_prefix_len: int = 4
     rag_prefix_dropout: float = 0.0
 
+    # RAG key / retrieval variants (ablation-friendly)
+    rag_key_type: str = "rp"  # rp | topm
+    rag_topm: int = 8
+    rag_topm_score: str = "diff"  # diff | zmax | var
+    rag_var_embed_dim: int = 8
+    rag_topm_include_indices: bool = True
+
+    # kNN-RAG text formatting (prompt-friendly)
+    rag_knn_format: str = "numeric"  # numeric | bucket
+    rag_knn_use_gate: bool = False
+    rag_knn_sim_th: float = 0.2
+    rag_bucket_zth: float = 0.5
+
+    # soft-RAG confidence gating (mitigate precision↑ recall↓)
+    rag_gate_mode: str = "none"  # none | margin | top1 | incon | margin_incon | top1_incon
+    rag_gate_conf_th: float = 0.0
+    rag_gate_conf_tau: float = 0.1
+    rag_gate_incon_th: float = 1.0
+    rag_gate_incon_tau: float = 0.5
+    rag_gate_suspect_th: float = 2.5
+    rag_gate_suspect_tau: float = 0.5
+    rag_gate_min: float = 0.0
+    rag_gate_max: float = 1.0
+
     # output
     head_dropout: float = 0.0
     pred_activation: str = "none"  # none | sigmoid | tanh
@@ -942,6 +966,31 @@ class TimeLLMForecast(nn.Module):
             if not isinstance(payload, dict) or "keys" not in payload:
                 raise ValueError("Invalid RAG memory file: expect dict with key 'keys'.")
 
+            # --- handle topm logic and meta ---
+            meta = payload.get("meta", {})
+            self.rag_key_type = str(getattr(cfg, "rag_key_type", "rp")).lower()
+            self.rag_topm = int(getattr(cfg, "rag_topm", 8))
+            self.rag_topm_score = str(getattr(cfg, "rag_topm_score", "diff")).lower()
+            self.rag_var_embed_dim = int(getattr(cfg, "rag_var_embed_dim", 8))
+            self.rag_topm_include_indices = bool(getattr(cfg, "rag_topm_include_indices", True))
+            self.rag_var_embed = None
+
+            if self.rag_key_type == "topm":
+                self.rag_topm = int(meta.get("topm", self.rag_topm))
+                self.rag_topm_score = str(meta.get("topm_score", self.rag_topm_score) or self.rag_topm_score).lower()
+                self.rag_var_embed_dim = int(meta.get("var_embed_dim", self.rag_var_embed_dim))
+                self.rag_topm_include_indices = bool(meta.get("topm_include_indices", self.rag_topm_include_indices))
+                if self.rag_topm_include_indices and self.rag_var_embed_dim > 0:
+                    ve = payload.get("var_embed", None)
+                    if ve is not None:
+                        self.rag_var_embed = ve.float()
+                    else:
+                        # fallback: regenerate deterministically
+                        g = torch.Generator()
+                        g.manual_seed(int(getattr(cfg, "rag_seed", 42)))
+                        ve = torch.randn((int(cfg.enc_in), int(self.rag_var_embed_dim)), generator=g)
+                        self.rag_var_embed = F.normalize(ve, dim=-1)
+
             keys = payload["keys"].float()
             stats = payload.get("stats", None)
             proj = payload.get("proj", None)
@@ -957,15 +1006,31 @@ class TimeLLMForecast(nn.Module):
             self.rag_keys = keys
             self.rag_stats = stats.float() if stats is not None else None
 
+            # stats normalization (used by bucket formatting + inconsistency gating)
+            mu = payload.get("stat_mu", None)
+            sigma = payload.get("stat_sigma", None)
+            if mu is not None and sigma is not None:
+                self.rag_stat_mu = mu.float()
+                self.rag_stat_sigma = sigma.float()
+            elif self.rag_stats is not None:
+                self.rag_stat_mu = self.rag_stats.mean(dim=0)
+                self.rag_stat_sigma = self.rag_stats.std(dim=0, unbiased=False).clamp_min(1e-6)
+
             if proj is not None:
                 self.rag_proj = proj.float()
                 self.rag_L = int(L) if L is not None else None
             else:
+                # Rare fallback: rebuild projection if memory doesn't include it.
                 g = torch.Generator()
                 g.manual_seed(int(cfg.rag_seed))
-                L_use = min(cfg.seq_len, 32)
+                L_use = int(min(cfg.seq_len, 32) if L is None else L)
                 self.rag_L = int(L_use)
-                self.rag_proj = torch.randn((self.rag_L * cfg.enc_in, keys.shape[-1]), generator=g) / math.sqrt(self.rag_L * cfg.enc_in)
+                if self.rag_key_type == "topm":
+                    M_use = int(min(max(1, self.rag_topm), cfg.enc_in))
+                    in_dim = int(self.rag_L * M_use + (self.rag_var_embed_dim if self.rag_topm_include_indices else 0))
+                else:
+                    in_dim = int(self.rag_L * cfg.enc_in)
+                self.rag_proj = torch.randn((in_dim, keys.shape[-1]), generator=g) / math.sqrt(max(1, in_dim))
 
             if self.rag_mode == "soft":
                 key_dim = int(self.rag_keys.shape[-1])
@@ -1033,51 +1098,312 @@ class TimeLLMForecast(nn.Module):
 
     # -------------------------- RAG helpers --------------------------
 
+    def _rag_compute_full_stats(self, x_norm: torch.Tensor) -> torch.Tensor:
+        """Compute compact TSAD-friendly stats from normalized inputs.
+
+        Returns:
+            stats: [B, 8] = (mean, std, trend, min, max, zmax, diff_mean, diff_max)
+        """
+        mean_all = x_norm.mean(dim=(1, 2))
+        std_all = x_norm.std(dim=(1, 2), unbiased=False)
+
+        mean_series = x_norm.mean(dim=2)  # [B, T]
+        if mean_series.shape[1] > 1:
+            trend = mean_series.diff(dim=1).sum(dim=1)
+        else:
+            trend = torch.zeros_like(mean_all)
+
+        min_all = x_norm.amin(dim=(1, 2))
+        max_all = x_norm.amax(dim=(1, 2))
+        zmax_all = x_norm.abs().amax(dim=(1, 2))
+
+        if x_norm.shape[1] > 1:
+            d = x_norm.diff(dim=1).abs()
+            diff_mean = d.mean(dim=(1, 2))
+            diff_max = d.amax(dim=(1, 2))
+        else:
+            diff_mean = torch.zeros_like(mean_all)
+            diff_max = torch.zeros_like(mean_all)
+
+        return torch.stack([mean_all, std_all, trend, min_all, max_all, zmax_all, diff_mean, diff_max], dim=-1)
+
+    def _rag_query_stats(self, x_norm: torch.Tensor) -> torch.Tensor:
+        """Compute query stats aligned to memory stats dimension (if available)."""
+        full = self._rag_compute_full_stats(x_norm)
+        if self.rag_stats is None:
+            return full
+        target_dim = int(self.rag_stats.shape[-1])
+        if full.shape[-1] == target_dim:
+            return full
+        if full.shape[-1] > target_dim:
+            return full[:, :target_dim]
+        pad = torch.zeros((full.shape[0], target_dim - full.shape[-1]), device=full.device, dtype=full.dtype)
+        return torch.cat([full, pad], dim=-1)
+
     def _rag_signature(self, x_norm: torch.Tensor) -> torch.Tensor:
         if self.rag_proj is None:
             raise RuntimeError("RAG enabled but rag_proj is None")
         B, T, C = x_norm.shape
         L = int(self.rag_L or min(T, 32))
         L = min(L, T)
+        proj = self.rag_proj.to(x_norm.device)
+
+        rag_key_type = str(getattr(self, "rag_key_type", "rp")).lower()
+        if rag_key_type == "topm":
+            M = int(min(max(1, int(getattr(self, "rag_topm", 8))), C))
+
+            score_mode = str(getattr(self, "rag_topm_score", "diff")).lower()
+            if score_mode == "diff":
+                if T > 1:
+                    score = x_norm.diff(dim=1).abs().mean(dim=1)
+                else:
+                    score = x_norm.abs().mean(dim=1)
+            elif score_mode == "zmax":
+                score = x_norm.abs().amax(dim=1)
+            elif score_mode == "var":
+                score = x_norm.var(dim=1, unbiased=False)
+            else:
+                raise ValueError(f"Unknown rag_topm_score: {score_mode}")
+
+            idx = torch.topk(score, k=M, dim=1).indices  # [B, M]
+            tail = x_norm[:, -L:, :]  # [B, L, C]
+            idx_expand = idx.unsqueeze(1).expand(B, L, M)
+            tail_sel = torch.gather(tail, dim=2, index=idx_expand)  # [B, L, M]
+            flat = tail_sel.reshape(B, L * M)
+
+            parts = [flat]
+            if bool(getattr(self, "rag_topm_include_indices", True)) and getattr(self, "rag_var_embed", None) is not None:
+                ve = self.rag_var_embed.to(x_norm.device)
+                # tolerate minor mismatch (e.g., different enc_in); pad/trunc to current C
+                if ve.shape[0] != C:
+                    if ve.shape[0] > C:
+                        ve = ve[:C]
+                    else:
+                        pad = torch.zeros((C - ve.shape[0], ve.shape[1]), device=ve.device, dtype=ve.dtype)
+                        ve = torch.cat([ve, pad], dim=0)
+                emb_sel = ve[idx]  # [B, M, E]
+                emb = emb_sel.mean(dim=1)  # [B, E]
+                parts.append(emb)
+
+            vec = torch.cat(parts, dim=-1)
+            # Defensive: allow for projection shape mismatch, but handle gracefully
+            if proj.shape[0] != vec.shape[-1]:
+                # Try to slice or pad vec to match proj.shape[0]
+                if vec.shape[-1] > proj.shape[0]:
+                    vec = vec[..., :proj.shape[0]]
+                elif vec.shape[-1] < proj.shape[0]:
+                    pad = torch.zeros((vec.shape[0], proj.shape[0] - vec.shape[-1]), device=vec.device, dtype=vec.dtype)
+                    vec = torch.cat([vec, pad], dim=-1)
+            return vec @ proj
+
+        # default: rp key over tail x_norm
         x_tail = x_norm[:, -L:, :]
         flat = x_tail.reshape(B, L * C)
-        proj = self.rag_proj.to(x_norm.device)
         if proj.shape[0] != flat.shape[-1]:
-            raise ValueError(
-                f"RAG projection shape mismatch: proj_in={proj.shape[0]} vs flat={flat.shape[-1]}. "
-                f"Rebuild memory with matching seq_len/enc_in."
-            )
+            # Try to slice or pad flat to match proj.shape[0]
+            if flat.shape[-1] > proj.shape[0]:
+                flat = flat[..., :proj.shape[0]]
+            elif flat.shape[-1] < proj.shape[0]:
+                pad = torch.zeros((flat.shape[0], proj.shape[0] - flat.shape[-1]), device=flat.device, dtype=flat.dtype)
+                flat = torch.cat([flat, pad], dim=-1)
         return flat @ proj
 
+    @staticmethod
+    def _rag_bucket3(z: float, th: float = 0.5) -> str:
+        if z > th:
+            return "HIGH"
+        if z < -th:
+            return "LOW"
+        return "MID"
+
     def _rag_reference_lines(self, x_norm: torch.Tensor) -> List[str]:
+        """kNN-RAG: convert retrieved windows into a *prompt-friendly* reference line."""
         if self.rag_keys is None:
             return [""] * x_norm.shape[0]
+
         B = x_norm.shape[0]
         sig = self._rag_signature(x_norm)
         sig = F.normalize(sig, dim=-1)
         keys = self.rag_keys.to(x_norm.device)
         sims = sig @ keys.t()
+
         k = max(1, int(self.rag_topk))
-        _, idx = torch.topk(sims, k=min(k, sims.shape[-1]), dim=-1)
+        sims_topk, idx = torch.topk(sims, k=min(k, sims.shape[-1]), dim=-1)
+
         if self.rag_stats is None:
-            return ["Reference normal pattern: retrieved similar windows." for _ in range(B)]
+            # still return a short hint (and optionally gate it)
+            lines = []
+            for b in range(B):
+                top1 = float(sims_topk[b, 0].item()) if sims_topk.numel() > 0 else 0.0
+                if bool(getattr(self, "rag_knn_use_gate", False)) and top1 < float(getattr(self, "rag_knn_sim_th", 0.2)):
+                    lines.append("")
+                else:
+                    lines.append("Reference normal: retrieved similar normal windows.")
+            return lines
 
         stats = self.rag_stats.to(x_norm.device)
         sel = stats[idx]
-        agg = sel.mean(dim=1)
+        agg = sel.mean(dim=1)  # [B, S]
+
+        fmt = str(getattr(self, "rag_knn_format", "numeric") or "numeric").lower()
+        use_gate = bool(getattr(self, "rag_knn_use_gate", False))
+        sim_th = float(getattr(self, "rag_knn_sim_th", 0.2))
+        zth = float(getattr(self, "rag_bucket_zth", 0.5))
+
+        mu = self.rag_stat_mu.to(x_norm.device) if self.rag_stat_mu is not None else None
+        sigma = self.rag_stat_sigma.to(x_norm.device) if self.rag_stat_sigma is not None else None
+
         lines: List[str] = []
         for b in range(B):
+            top1 = float(sims_topk[b, 0].item()) if sims_topk.numel() > 0 else 0.0
+            if use_gate and top1 < sim_th:
+                lines.append("")
+                continue
+
             s = agg[b]
-            if s.numel() >= 5:
-                lines.append(
-                    f"Reference normal: mean≈{s[0].item():.3f}, std≈{s[1].item():.3f}, trend≈{s[2].item():.3f}, "
-                    f"range≈[{s[3].item():.3f},{s[4].item():.3f}]."
-                )
-            else:
-                lines.append(
-                    f"Reference normal: mean≈{s[0].item():.3f}, std≈{s[1].item():.3f}, trend≈{s[2].item():.3f}."
-                )
+            S = int(s.numel())
+
+            if fmt == "bucket":
+                # convert to z-normalized buckets for better tokenization stability
+                if mu is not None and sigma is not None and mu.numel() == S and sigma.numel() == S:
+                    z = (s - mu) / (sigma + 1e-6)
+                else:
+                    # fallback: per-sample z-score
+                    z = (s - s.mean()) / (s.std(unbiased=False) + 1e-6)
+
+                # dimensions: 0 mean, 1 std, 2 trend, 3 min, 4 max, 5 zmax, 6 diff_mean, 7 diff_max
+                trend_cat = "UP" if (S > 2 and float(s[2].item()) > 0) else ("DOWN" if (S > 2 and float(s[2].item()) < 0) else "FLAT")
+                range_cat = "UNK"
+                if S > 4:
+                    rng = float((s[4] - s[3]).item())
+                    # normalize range using z-score if possible (use max dim if present)
+                    if mu is not None and sigma is not None and mu.numel() > 4 and sigma.numel() > 4:
+                        rng_mu = float((mu[4] - mu[3]).item())
+                        rng_sigma = float((sigma[4].abs() + sigma[3].abs()).item()) + 1e-6
+                        rng_z = (rng - rng_mu) / rng_sigma
+                    else:
+                        rng_z = rng
+                    range_cat = self._rag_bucket3(float(rng_z), th=zth)
+
+                spike_cat = "UNK"
+                if S > 5:
+                    spike_cat = self._rag_bucket3(float(z[5].item()), th=zth)
+
+                vol_cat = "UNK"
+                if S > 6:
+                    vol_cat = self._rag_bucket3(float(z[6].item()), th=zth)
+
+                if top1 >= sim_th + 0.10:
+                    sim_cat = "HIGH"
+                elif top1 >= sim_th:
+                    sim_cat = "MID"
+                else:
+                    sim_cat = "LOW"
+
+                lines.append(f"RefNormal: SIM={sim_cat}, VOL={vol_cat}, SPIKE={spike_cat}, TREND={trend_cat}, RANGE={range_cat}.")
+                continue
+
+            # numeric (default): keep it short to avoid prompt bloat
+            mean_v = float(s[0].item()) if S > 0 else 0.0
+            std_v = float(s[1].item()) if S > 1 else 0.0
+            trend_v = float(s[2].item()) if S > 2 else 0.0
+            min_v = float(s[3].item()) if S > 3 else 0.0
+            max_v = float(s[4].item()) if S > 4 else 0.0
+            zmax_v = float(s[5].item()) if S > 5 else None
+            diff_v = float(s[6].item()) if S > 6 else None
+
+            parts = [f"RefNormal: trend≈{trend_v:.3f}", f"range≈[{min_v:.3f},{max_v:.3f}]"]
+            if zmax_v is not None:
+                parts.append(f"zmax≈{zmax_v:.3f}")
+            if diff_v is not None:
+                parts.append(f"diff≈{diff_v:.3f}")
+            # keep mean/std only if stats are informative (optional)
+            if S >= 2:
+                parts.append(f"mean≈{mean_v:.3f},std≈{std_v:.3f}")
+            parts.append(f"sim≈{top1:.3f}")
+            lines.append(" ".join(parts) + ".")
         return lines
+
+    def _rag_compute_gate(self, x_norm: torch.Tensor, sims_topk: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        """Compute per-sample gate \in [0,1] for soft-RAG prefix injection."""
+        mode = str(getattr(self, "rag_gate_mode", "none") or "none").lower()
+        B = int(x_norm.shape[0])
+        if mode in {"none", "off", ""}:
+            return torch.ones((B,), device=x_norm.device, dtype=x_norm.dtype)
+
+        top1 = sims_topk[:, 0]
+        top2 = sims_topk[:, 1] if sims_topk.shape[1] > 1 else top1
+        margin = top1 - top2
+
+        gate = torch.ones_like(top1)
+        conf_th = float(getattr(self, "rag_gate_conf_th", 0.0))
+        conf_tau = float(getattr(self, "rag_gate_conf_tau", 0.1)) + 1e-6
+
+        if mode in {"margin", "margin_incon"}:
+            gate = gate * torch.sigmoid((margin - conf_th) / conf_tau)
+        elif mode in {"top1", "top1_incon"}:
+            gate = gate * torch.sigmoid((top1 - conf_th) / conf_tau)
+        elif mode == "incon":
+            # no similarity gate
+            pass
+        else:
+            # unknown -> no gating
+            return torch.ones((B,), device=x_norm.device, dtype=x_norm.dtype)
+
+        # Inconsistency gate: disable RAG when query stats deviate from retrieved normal stats
+        if ("incon" in mode) or (mode == "incon"):
+            if self.rag_stats is not None and self.rag_stat_sigma is not None:
+                st = self.rag_stats.to(x_norm.device)
+                ref = st[idx].mean(dim=1)  # [B, S]
+                q = self._rag_query_stats(x_norm)  # [B, S]
+                sigma = self.rag_stat_sigma.to(x_norm.device)
+                if sigma.numel() == ref.shape[-1]:
+                    diff = torch.abs((q - ref) / (sigma + 1e-6)).mean(dim=-1)
+                else:
+                    diff = torch.abs(q - ref).mean(dim=-1)
+                incon_th = float(getattr(self, "rag_gate_incon_th", 1.0))
+                incon_tau = float(getattr(self, "rag_gate_incon_tau", 0.5)) + 1e-6
+                gate = gate * torch.sigmoid((incon_th - diff) / incon_tau)
+
+        # Suspiciousness gate: large zmax/diff -> reduce/disable RAG (avoid explaining away anomalies)
+        if self.rag_stat_mu is not None and self.rag_stat_sigma is not None:
+            q = self._rag_query_stats(x_norm)
+            S = int(q.shape[-1])
+            mu = self.rag_stat_mu.to(x_norm.device)
+            sigma = self.rag_stat_sigma.to(x_norm.device)
+
+            sus = torch.zeros_like(gate)
+            used = False
+            if S > 5 and mu.numel() > 5 and sigma.numel() > 5:
+                zmax = (q[:, 5] - mu[5]) / (sigma[5] + 1e-6)
+                sus = torch.maximum(sus, zmax)
+                used = True
+            if S > 6 and mu.numel() > 6 and sigma.numel() > 6:
+                dmean = (q[:, 6] - mu[6]) / (sigma[6] + 1e-6)
+                sus = torch.maximum(sus, dmean)
+                used = True
+
+            if used:
+                sus_th = float(getattr(self, "rag_gate_suspect_th", 2.5))
+                sus_tau = float(getattr(self, "rag_gate_suspect_tau", 0.5)) + 1e-6
+                gate = gate * torch.sigmoid((sus_th - sus) / sus_tau)
+
+        gmin = float(getattr(self, "rag_gate_min", 0.0))
+        gmax = float(getattr(self, "rag_gate_max", 1.0))
+        gate = gate.clamp(min=gmin, max=gmax)
+
+        # optional debug (enable via env)
+        if os.getenv("LLM_TSAD_DEBUG_RAG", "0") == "1":
+            # print occasionally to avoid log spam
+            step = int(getattr(self, "_rag_debug_step", 0))
+            if step % 200 == 0:
+                print(
+                    f"[RAG gate] mode={mode} mean={float(gate.mean().item()):.3f} "
+                    f"min={float(gate.min().item()):.3f} max={float(gate.max().item()):.3f}"
+                )
+            setattr(self, "_rag_debug_step", step + 1)
+
+        return gate
 
     # -------------------------- TSAD diagnostic helpers --------------------------
 

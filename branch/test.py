@@ -92,6 +92,24 @@ _FIXED_DEFAULTS = {
     "llm_out_proj_dropout": 0.0,
     "llm_rag_prefix_len": 4,
     "llm_rag_prefix_dropout": 0.0,
+    "llm_rag_key_type": "rp",
+    "llm_rag_topm": 8,
+    "llm_rag_topm_score": "diff",
+    "llm_rag_var_embed_dim": 8,
+    "llm_rag_topm_include_indices": True,
+    "llm_rag_knn_format": "numeric",
+    "llm_rag_knn_use_gate": False,
+    "llm_rag_knn_sim_th": 0.2,
+    "llm_rag_bucket_zth": 0.5,
+    "llm_rag_gate_mode": "none",
+    "llm_rag_gate_conf_th": 0.0,
+    "llm_rag_gate_conf_tau": 0.1,
+    "llm_rag_gate_incon_th": 1.0,
+    "llm_rag_gate_incon_tau": 0.5,
+    "llm_rag_gate_suspect_th": 2.5,
+    "llm_rag_gate_suspect_tau": 0.5,
+    "llm_rag_gate_min": 0.0,
+    "llm_rag_gate_max": 1.0,
 
     # ---- v2: reprogramming prototype routing ----
     "llm_proto_topk": 0,
@@ -309,7 +327,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--llm_diag_w_stuck", type=float, default=_FIXED_DEFAULTS.get("llm_diag_w_stuck", 0.5))
 
     # new: feature mixer (optional)
-    p.add_argument("--llm_feature_mixer", type=str, default=_FIXED_DEFAULTS.get("llm_feature_mixer", "none"), choices=["none", "identity", "mlp", "lowrank", "mix"])
+    p.add_argument("--llm_feature_mixer", type=str, default=_FIXED_DEFAULTS.get("llm_feature_mixer", "none"), choices=["none", "identity", "mlp", "lowrank", "mix"], help="optional cross-feature mixer")
     p.add_argument("--llm_mixer_rank", type=int, default=_FIXED_DEFAULTS.get("llm_mixer_rank", 64))
 
     # RAG knobs (optional; keep in sync with branch/run.py)
@@ -317,23 +335,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--llm_rag_memory", type=str, default=_FIXED_DEFAULTS.get("llm_rag_memory", ""))
     p.add_argument("--llm_rag_topk", type=int, default=_FIXED_DEFAULTS.get("llm_rag_topk", 3))
     p.add_argument("--llm_rag_max_items", type=int, default=_FIXED_DEFAULTS.get("llm_rag_max_items", 10000))
-    p.add_argument("--llm_rag_seed", type=int, default=_FIXED_DEFAULTS.get("llm_rag_seed", 42))
-    p.add_argument("--llm_rag_prefix_len", type=int, default=_FIXED_DEFAULTS.get("llm_rag_prefix_len", 4))
-    p.add_argument("--llm_rag_prefix_dropout", type=float, default=_FIXED_DEFAULTS.get("llm_rag_prefix_dropout", 0.0))
+    p.add_argument("--llm_rag_seed", type=int, default=_FIXED_DEFAULTS["llm_rag_seed"], help="seed (used only if memory file has no projection)")
+    p.add_argument("--llm_rag_prefix_len", type=int, default=_FIXED_DEFAULTS["llm_rag_prefix_len"], help="soft-RAG prefix length")
+    p.add_argument("--llm_rag_prefix_dropout", type=float, default=_FIXED_DEFAULTS["llm_rag_prefix_dropout"], help="dropout on soft prefix")
 
-    # predictor loss args (Eval-align) -- parsed for reproducibility; not used in testing
+    # new: retrieval key variants (ablation)
+    p.add_argument("--llm_rag_key_type", type=str, default=_FIXED_DEFAULTS["llm_rag_key_type"], choices=["rp", "topm"])
+    p.add_argument("--llm_rag_topm", type=int, default=_FIXED_DEFAULTS["llm_rag_topm"], help="(topm key) number of variables to keep")
+    p.add_argument("--llm_rag_topm_score", type=str, default=_FIXED_DEFAULTS["llm_rag_topm_score"], choices=["diff", "zmax", "var"])
+    p.add_argument("--llm_rag_var_embed_dim", type=int, default=_FIXED_DEFAULTS["llm_rag_var_embed_dim"], help="(topm key) variable-id embedding dim")
+    p.add_argument("--llm_rag_topm_include_indices", default=_FIXED_DEFAULTS["llm_rag_topm_include_indices"], type=eval)
+
+    # new: kNN-RAG text formatting (ablation)
+    p.add_argument("--llm_rag_knn_format", type=str, default=_FIXED_DEFAULTS["llm_rag_knn_format"], choices=["numeric", "bucket"])
+    p.add_argument("--llm_rag_knn_use_gate", default=_FIXED_DEFAULTS["llm_rag_knn_use_gate"], type=eval, help="skip kNN reference when sim below threshold")
+    p.add_argument("--llm_rag_knn_sim_th", type=float, default=_FIXED_DEFAULTS["llm_rag_knn_sim_th"], help="kNN gate threshold on top1 sim")
+    p.add_argument("--llm_rag_bucket_zth", type=float, default=_FIXED_DEFAULTS["llm_rag_bucket_zth"], help="bucket threshold on z-normalized stats")
+
+    # new: soft-RAG confidence gating (ablation)
     p.add_argument(
-        "--pred_loss_type",
-        type=str,
-        default=_FIXED_DEFAULTS.get("pred_loss_type", "mse"),
-        choices=["mse", "nll", "topk_mse", "topk_nll", "topk_mae", "topk_huber", "mix", "mix_nll"],
+    "--llm_rag_gate_mode",
+    type=str,
+    default=_FIXED_DEFAULTS["llm_rag_gate_mode"],
+    choices=["none", "margin", "top1", "incon", "margin_incon", "top1_incon"],
+    help="per-sample gate for soft-RAG prefix (fix precision↑ recall↓)",
     )
-    p.add_argument("--pred_topk", type=int, default=_FIXED_DEFAULTS.get("pred_topk", 1))
-    p.add_argument("--pred_horizon_agg", type=str, default=_FIXED_DEFAULTS.get("pred_horizon_agg", "max"), choices=["sum", "mean", "max"])
-    p.add_argument("--pred_feature_agg", type=str, default=_FIXED_DEFAULTS.get("pred_feature_agg", "sum"), choices=["sum", "mean", "max"])
-    p.add_argument("--pred_mix_alpha", type=float, default=_FIXED_DEFAULTS.get("pred_mix_alpha", 0.3))
-    p.add_argument("--pred_mix_topk_base", type=str, default=_FIXED_DEFAULTS.get("pred_mix_topk_base", "mse"), choices=["mse", "mae", "huber", "nll"])
-    p.add_argument("--pred_huber_delta", type=float, default=_FIXED_DEFAULTS.get("pred_huber_delta", 1.0))
+    p.add_argument("--llm_rag_gate_conf_th", type=float, default=_FIXED_DEFAULTS["llm_rag_gate_conf_th"])
+    p.add_argument("--llm_rag_gate_conf_tau", type=float, default=_FIXED_DEFAULTS["llm_rag_gate_conf_tau"])
+    p.add_argument("--llm_rag_gate_incon_th", type=float, default=_FIXED_DEFAULTS["llm_rag_gate_incon_th"])
+    p.add_argument("--llm_rag_gate_incon_tau", type=float, default=_FIXED_DEFAULTS["llm_rag_gate_incon_tau"])
+    p.add_argument("--llm_rag_gate_suspect_th", type=float, default=_FIXED_DEFAULTS["llm_rag_gate_suspect_th"])
+    p.add_argument("--llm_rag_gate_suspect_tau", type=float, default=_FIXED_DEFAULTS["llm_rag_gate_suspect_tau"])
+    p.add_argument("--llm_rag_gate_min", type=float, default=_FIXED_DEFAULTS["llm_rag_gate_min"])
+    p.add_argument("--llm_rag_gate_max", type=float, default=_FIXED_DEFAULTS["llm_rag_gate_max"])
 
     # evaluation params (keep but optional)
     p.add_argument("--search_steps", type=int, default=_FIXED_DEFAULTS["search_steps"])
